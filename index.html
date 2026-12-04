@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>泸州大贰 · 网页客户端</title>
+  <link rel="stylesheet" href="style.css?v=3">
+  <script src="protobuf.min.js"></script>
+</head>
+<body>
+  <div id="app">
+    <!-- 登录 -->
+    <section id="login-view" class="view">
+      <div class="login-card">
+        <div class="brand">
+          <div class="brand-mark">贰</div>
+          <div>
+            <h1>泸州大贰</h1>
+            <p class="sub">网页体验客户端</p>
+          </div>
+        </div>
+        <label class="field">服务器地址
+          <input id="login-server" value="http://127.0.0.1:7350" autocomplete="off">
+        </label>
+        <label class="field">服务器 Key
+          <input id="login-key" value="defaultkey" autocomplete="off">
+        </label>
+        <label class="field">昵称
+          <input id="login-nickname" maxlength="32" placeholder="输入昵称后进入游戏" autocomplete="off">
+        </label>
+        <div class="login-actions">
+          <button id="btn-login" class="btn primary big">进入游戏</button>
+          <button id="btn-new-account" class="btn ghost">换一个测试账号</button>
+        </div>
+        <p class="hint">同一浏览器多开标签页会使用不同测试账号，可直接体验三人对局。</p>
+        <p class="hint">启动：在 <code>web-client</code> 目录执行 <code>python3 -m http.server 8088</code>，然后访问 <code>http://127.0.0.1:8088</code></p>
+        <p id="login-error" class="error"></p>
+      </div>
+    </section>
+
+    <!-- 大厅 -->
+    <section id="lobby-view" class="view hidden">
+      <header class="topbar">
+        <div class="topbar-user">
+          <span class="avatar" id="lobby-avatar">我</span>
+          <div>
+            <div class="name" id="lobby-nickname">未登录</div>
+            <div class="muted" id="lobby-userid"></div>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <button id="btn-lobby-history" class="btn">牌局历史</button>
+          <button id="btn-logout" class="btn ghost">退出登录</button>
+        </div>
+      </header>
+      <div class="lobby-grid">
+        <div class="panel">
+          <h2>创建房间</h2>
+          <div class="form-grid">
+            <label class="field">一场局数
+              <select id="create-rounds">
+                <option value="1">1 局</option>
+                <option value="2" selected>2 局</option>
+                <option value="3">3 局</option>
+                <option value="4">4 局</option>
+                <option value="6">6 局</option>
+                <option value="8">8 局</option>
+              </select>
+            </label>
+            <label class="field">所属比赛
+              <select id="create-competition">
+                <option value="">不归属比赛</option>
+              </select>
+            </label>
+            <label class="field">底分模式
+              <select id="create-base-mode">
+                <option value="1" selected>加底</option>
+                <option value="2">不加底</option>
+              </select>
+            </label>
+            <label class="field">底分
+              <select id="create-base-score">
+                <option value="2">2</option>
+                <option value="3">3</option>
+                <option value="4" selected>4</option>
+                <option value="5">5</option>
+                <option value="6">6</option>
+                <option value="7">7</option>
+              </select>
+            </label>
+            <label class="field">封顶颗数
+              <select id="create-cap">
+                <option value="48">48</option>
+                <option value="96" selected>96</option>
+                <option value="128">128</option>
+                <option value="256">256</option>
+                <option value="280">280</option>
+              </select>
+            </label>
+            <label class="field">恰乱档
+              <select id="create-qia-luan">
+                <option value="1" selected>恰 2 / 乱 2</option>
+                <option value="2">恰 5 / 乱 6</option>
+                <option value="3">恰 8 / 乱 8</option>
+                <option value="4">恰 8 / 乱 10</option>
+              </select>
+            </label>
+          </div>
+          <div class="switch-row">
+            <label class="switch"><input type="checkbox" id="create-self-draw" checked><span>自摸翻倍</span></label>
+            <label class="switch"><input type="checkbox" id="create-pay-all" checked><span>放炮包赔</span></label>
+          </div>
+          <div class="special-title">特殊玩法</div>
+          <div id="special-plays" class="special-grid"></div>
+          <button id="btn-create" class="btn primary wide">创建房间</button>
+        </div>
+
+        <div class="panel">
+          <h2>加入房间</h2>
+          <label class="field">房间号
+            <input id="join-code" maxlength="6" inputmode="numeric" placeholder="输入 6 位房间号" autocomplete="off">
+          </label>
+          <button id="btn-join" class="btn primary wide">加入房间</button>
+          <div class="divider"></div>
+          <h3>最近的房间</h3>
+          <div id="recent-room" class="muted">暂无</div>
+          <button id="btn-rejoin" class="btn wide hidden">回到上次房间</button>
+        </div>
+
+        <div class="panel">
+          <h2>比赛</h2>
+          <div class="form-grid">
+            <button id="btn-competition-create" class="btn primary">创建比赛</button>
+            <button id="btn-competition-join" class="btn">加入比赛</button>
+          </div>
+          <div class="divider"></div>
+          <div id="competition-list" class="muted">暂无比赛</div>
+          <p class="hint">加入比赛需拥有者同意；比赛结束后从列表与筛选中隐藏。</p>
+        </div>
+
+        <div class="panel">
+          <h2>我的战绩</h2>
+          <div id="lobby-stats" class="stats-box">
+            <div class="stat"><span id="stat-rounds">0</span><em>对局局数</em></div>
+            <div class="stat"><span id="stat-last-delta">--</span><em>最近得分</em></div>
+            <div class="stat"><span id="stat-total-delta">--</span><em>最近累计</em></div>
+          </div>
+          <button id="btn-lobby-history-2" class="btn wide">查看全部牌局历史</button>
+          <p class="hint">历史包含每局行牌记录，仅参与者可查看。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 房间与牌桌 -->
+    <section id="room-view" class="view hidden">
+      <header class="room-header">
+        <div class="room-title">
+          <span class="room-code" id="room-code">------</span>
+          <span id="room-status" class="pill">waiting</span>
+          <span class="muted">第 <b id="room-round">0</b> / <b id="room-rounds">1</b> 局</span>
+          <span class="muted" id="room-mode"></span>
+          <span class="muted" id="room-competition"></span>
+        </div>
+        <div class="room-header-actions">
+          <span class="deadline" id="room-deadline"></span>
+          <button id="btn-auto" class="btn small">托管：关</button>
+          <button id="btn-room-history" class="btn small">牌局历史</button>
+          <button id="btn-dissolve" class="btn small danger hidden">解散房间</button>
+          <button id="btn-leave" class="btn small ghost">退出房间</button>
+        </div>
+      </header>
+
+      <div class="room-layout">
+        <aside class="side-panel">
+          <h3>房间成员</h3>
+          <div id="players-panel"></div>
+          <div class="divider"></div>
+          <h3>本场累计</h3>
+          <div id="total-deltas" class="total-deltas"></div>
+          <div class="divider"></div>
+          <h3>规则</h3>
+          <div id="rules-summary" class="rules-summary"></div>
+        </aside>
+
+        <main class="table-wrap">
+          <div id="table-empty" class="table-empty">
+            <div class="empty-mark">贰</div>
+            <p>等待玩家加入并准备</p>
+          </div>
+          <div id="table" class="table hidden">
+            <div class="seat seat-left" id="seat-left"></div>
+            <div class="seat seat-right" id="seat-right"></div>
+            <div class="table-center">
+              <div class="center-top">
+                <div class="center-info" id="center-info"></div>
+                <div class="center-cards">
+                  <div class="mini-card-slot"><span class="slot-label">待响应牌</span><div id="last-discard"></div></div>
+                  <div class="mini-card-slot"><span class="slot-label">底牌</span><div id="exposed-card"></div></div>
+                  <div class="mini-card-slot"><span class="slot-label">圈牌</span><div id="circle-card"></div></div>
+                </div>
+              </div>
+              <div class="center-meta" id="center-meta"></div>
+            </div>
+            <div class="self-seat">
+              <div class="self-head" id="self-head"></div>
+              <div class="self-melds" id="self-melds"></div>
+              <div class="self-river" id="self-river"></div>
+              <div class="self-hand" id="self-hand"></div>
+              <div class="self-actions" id="self-actions"></div>
+            </div>
+          </div>
+        </main>
+
+        <aside class="side-panel log-panel">
+          <h3>对局动态</h3>
+          <div id="log-list" class="log-list"></div>
+        </aside>
+      </div>
+
+      <div id="ready-bar" class="ready-bar hidden">
+        <div id="location-warning" class="location-warning hidden">
+          <span id="location-warning-text"></span>
+          <button id="btn-location-confirm" class="btn">确认继续</button>
+        </div>
+        <span id="ready-text">等待所有玩家准备</span>
+        <div class="ready-players" id="ready-players"></div>
+        <button id="btn-ready" class="btn primary">准备</button>
+      </div>
+    </section>
+  </div>
+
+  <div id="modal-root"></div>
+  <div id="toast-root"></div>
+  <script src="app.js?v=12"></script>
+</body>
+</html>
