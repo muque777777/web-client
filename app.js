@@ -10,7 +10,7 @@ const TYPE_NAMES = [
   'GameState', 'GameResult', 'GameHand',
   'DiscardRequest', 'SelfDrawWinRequest', 'DeclareQuadRequest',
   'ClaimHuRequest', 'ClaimPengRequest', 'ClaimZhaoRequest', 'ClaimChiRequest',
-  'PassRequest',
+  'PassRequest', 'DeclareBaoRequest',
   'GameHistoryListRequest', 'GameHistoryListResponse',
   'GameHistoryGetRequest', 'GameHistoryGetResponse',
   'GetProfileRequest', 'GetProfileResponse', 'UpdateProfileRequest', 'UpdateProfileResponse',
@@ -33,6 +33,7 @@ const OP_PENG = 14;
 const OP_CHI = 15;
 const OP_PASS = 16;
 const OP_ZHAO = 17;
+const OP_DECLARE_BAO = 19;
 const EV_ROOM = 100;
 const EV_START = 101;
 const EV_LOCATION_CONFLICT = 102;
@@ -47,11 +48,11 @@ const SPECIAL_PLAYS = [
   [8, '黑开'], [9, '困归'], [10, '红底'], [11, '堂底归'], [12, '二维码'], [13, '血战'],
 ];
 const STATUS_LABEL = { waiting: '等待准备', playing: '行牌中', between_rounds: '局间准备', dissolved: '已解散' };
-const PHASE_LABEL = { playing: '行牌', claiming: '响应中', finished: '本局结束' };
+const PHASE_LABEL = { declaring: '爆牌声明', playing: '行牌', claiming: '响应中', finished: '本局结束' };
 const MELD_LABEL = { 1: '碰', 2: '砍', 3: '招', 4: '垅', 5: '吃' };
 const ACTION_LABEL = {
   start: '开局', draw: '摸牌', discard: '打牌', keep: '过牌', quad: '招/垅',
-  peng: '碰', zhao: '招', chi: '吃', pass: '过', hu: '胡牌', draw_result: '黄庄',
+  peng: '碰', zhao: '招', chi: '吃', pass: '过', hu: '胡牌', draw_result: '黄庄', bao: '爆牌',
 };
 const QIA_LUAN_LABEL = { 1: '恰2/乱2', 2: '恰5/乱6', 3: '恰8/乱8', 4: '恰8/乱10' };
 const PATTERN_LABEL = {
@@ -59,6 +60,7 @@ const PATTERN_LABEL = {
   gui: '归', circle: '圈', red_circle: '红圈', air_fly: '飞天', black_opening: '黑开',
   three_long_four_kan: '三龙四坎', three_zhao: '三招胡', kun_hu: '坤胡', kun_gui: '困归',
   red_bottom: '红底', red_bottom_follow: '红底跟', hall_bottom_gui: '堂底归', qr_code: '二维码',
+  bao_hu: '爆胡', sha_bao: '杀爆', ding_bao_hu: '顶爆胡',
 };
 
 /* ============================== 状态 ============================== */
@@ -98,7 +100,7 @@ const S = {
 let protoRoot = null;
 const T = {};
 // proto 与 app.js 共用版本号：改协议后同时递增，避免浏览器命中旧缓存。
-const PROTO_VER = '12';
+const PROTO_VER = '13';
 
 /* ============================== 工具 ============================== */
 
@@ -909,6 +911,7 @@ function payloadTypeFor(op) {
     case OP_ZHAO: return 'ClaimZhaoRequest';
     case OP_CHI: return 'ClaimChiRequest';
     case OP_PASS: return 'PassRequest';
+    case OP_DECLARE_BAO: return 'DeclareBaoRequest';
     default: throw new Error('未知操作码 ' + op);
   }
 }
@@ -1308,14 +1311,20 @@ function renderTable() {
   const recDiscard = rec?.action === 'discard' ? rec.card : null;
   // 翻牌不再需要手动打出，轮到自己时直接选择手牌。
   const canDiscardHand = myTurn;
+  const declareHint = g.phase === 'declaring'
+    ? (selfPlayer?.declareResponded ? '已表态，等待其他玩家…'
+      : (g.selfCanDeclareBao ? '已下叫，可选择爆牌（叫牌）' : '本局不满足爆牌条件'))
+    : '';
   $('#self-head').innerHTML = `
     <div>
       <span class="self-name">${esc(playerName(selfSeat))}</span>
       ${selfPlayer?.isDealer ? '<span class="tag dealer">庄</span>' : ''}
+      ${selfPlayer?.bao ? '<span class="tag warn">爆牌</span>' : ''}
+      ${g.phase === 'declaring' && selfPlayer?.declareResponded ? '<span class="tag">已表态</span>' : ''}
       ${selfPlayer?.out ? '<span class="tag out">已胡退出</span>' : ''}
       <span class="hand-count">手牌 ${(g.selfHand || []).length} 张 · 翻牌 ${exposedDraws.length} 张 · 累计 ${fmtDelta(totalDelta(selfSeat))}</span>
     </div>
-    <div class="turn-hint">${myTurn ? (S.auto ? '托管中，自动出牌' : '轮到你打牌（超时自动出牌）') : ''}</div>`;
+    <div class="turn-hint">${declareHint || (myTurn ? (S.auto ? '托管中，自动出牌' : '轮到你打牌（超时自动出牌）') : '')}</div>`;
   $('#self-melds').innerHTML = (selfPlayer?.melds || []).map(meldEl).join('');
   // 翻牌与打牌按顺序合并展示，用「翻」「打」角标区分。
   $('#self-river').innerHTML = riverEls(selfPlayer, '牌河');
@@ -1350,6 +1359,7 @@ function renderOpponent(node, player) {
   const active = (g.phase === 'playing' || g.phase === 'claiming') && Number(g.currentSeat) === Number(player.seat);
   const tags = [];
   if (player.isDealer) tags.push('<span class="tag dealer">庄</span>');
+  if (player.bao) tags.push('<span class="tag warn">爆</span>');
   if (player.out) tags.push('<span class="tag out">已胡</span>');
   node.innerHTML = `<div class="opponent ${active ? 'active' : ''}">
     <div class="op-head">
@@ -1418,6 +1428,14 @@ function renderActions() {
     } else {
       buttons.push(actionButton('过', 'pass', '', isRec('pass')));
     }
+  } else if (g.phase === 'declaring') {
+    const selfPlayer = mergedPlayers(g).find((p) => Number(p.seat) === selfSeat);
+    if (selfPlayer?.declareResponded) {
+      buttons.push('<span class="muted">已表态，等待其他玩家…</span>');
+    } else {
+      if (g.selfCanDeclareBao) buttons.push(actionButton('爆牌（叫牌）', 'declarebao', 'primary', isRec('declare_bao')));
+      buttons.push(actionButton('不爆', 'pass', '', isRec('pass')));
+    }
   } else if (g.phase === 'claiming' && opts) {
     if (opts.canHu) buttons.push(actionButton('胡', 'hu', 'primary', isRec('claim_hu')));
     if (opts.canPeng) buttons.push(actionButton('碰', 'peng', '', isRec('claim_peng')));
@@ -1451,6 +1469,7 @@ function renderActions() {
       if (action === 'peng') return sendOp(OP_PENG);
       if (action === 'zhao') return sendOp(OP_ZHAO);
       if (action === 'pass') return sendOp(OP_PASS);
+      if (action === 'declarebao') return sendOp(OP_DECLARE_BAO);
       if (action === 'chi') return openChiModal();
       if (action === 'quad') {
         return sendOp(OP_QUAD, { card: { suit: Number(node.dataset.suit), rank: Number(node.dataset.rank) } });
@@ -1587,8 +1606,10 @@ function updateDeadlines() {
 function centerMetaHtml(now) {
   const g = S.game;
   if (!g) return '';
-  const turn = g.phase === 'playing' || g.phase === 'claiming'
-    ? `当前：${esc(playerName(g.currentSeat))}` : '本局结束';
+  const turn = g.phase === 'declaring'
+    ? '爆牌声明中'
+    : (g.phase === 'playing' || g.phase === 'claiming'
+      ? `当前：${esc(playerName(g.currentSeat))}` : '本局结束');
   const discardSeat = g.lastDiscardSeat != null && (g.lastDiscard || []).length
     ? `打牌：${esc(playerName(g.lastDiscardSeat))}` : '';
   return `<span>${turn}</span><span>${discardSeat}</span>${deadlineSpan(now)}`;
@@ -1597,6 +1618,14 @@ function centerMetaHtml(now) {
 // deadlineSpan 适配服务端新增的自由出牌超时：响应/行动共用 claim_deadline_ms。
 function deadlineSpan(now) {
   const g = S.game;
+  if (g?.phase === 'declaring') {
+    const expire = Number(g.declareDeadlineMs || 0);
+    if (!expire) return '';
+    if (expire > now) {
+      return `<span class="countdown">声明倒计时 ${fmtCountdown(expire - now)} · 超时视为不爆</span>`;
+    }
+    return '<span class="countdown">等待超时自动处理…</span>';
+  }
   const deadline = Number(g?.claimDeadlineMs || 0);
   if (!deadline || (g.phase !== 'claiming' && g.phase !== 'playing')) return '';
   const selfTurn = g.phase === 'playing' && Number(g.currentSeat) === Number(g.selfSeat);
@@ -1768,6 +1797,8 @@ function sendRecommendedAction() {
       if (compares.length && !compare) return false;
       return sendChi(option, compare);
     }
+    case 'declare_bao':
+      return !!g.selfCanDeclareBao && sendOp(OP_DECLARE_BAO);
     case 'pass':
       return !opts.mustClaim && sendOp(OP_PASS);
     case 'self_draw_win':
@@ -1809,12 +1840,22 @@ function autoAct() {
     : '-';
   const selfPlayer = mergedPlayers(g).find((p) => Number(p.seat) === Number(g.selfSeat));
   const exposedDraws = selfPlayer?.exposedDraws || [];
-  const key = `${g.phase}:${g.currentSeat}:${g.resultSeq || 0}:${(g.selfHand || []).length}:${exposedDraws.length}:${g.drawAckRequired ? 1 : 0}:${g.selfCanSpecialWin ? 1 : 0}:${(g.lastDiscard || []).map(cardKey).join(',')}:${optsSig}:${recSig}`;
+  const key = `${g.phase}:${g.currentSeat}:${g.resultSeq || 0}:${(g.selfHand || []).length}:${exposedDraws.length}:${g.drawAckRequired ? 1 : 0}:${g.selfCanSpecialWin ? 1 : 0}:${g.selfCanDeclareBao ? 1 : 0}:${selfPlayer?.declareResponded ? 1 : 0}:${(g.lastDiscard || []).map(cardKey).join(',')}:${optsSig}:${recSig}`;
   if (S.autoKey === key) return;
   const hadKey = !!S.autoKey;
   S.autoKey = key;
   if (hadKey) S.autoLoop = 0;
 
+  if (g.phase === 'declaring') {
+    if (selfPlayer?.declareResponded) return;
+    setTimeout(() => {
+      if (!S.auto || S.autoKey !== key) return;
+      if (sendRecommendedAction()) return;
+      if (S.game?.selfCanDeclareBao) return sendOp(OP_DECLARE_BAO);
+      return sendOp(OP_PASS);
+    }, autoDelay());
+    return;
+  }
   if (g.drawAckRequired) {
     S.autoKey = key;
     setTimeout(() => {
