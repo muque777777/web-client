@@ -414,6 +414,51 @@ code { background: rgba(0,0,0,.35); padding: 1px 5px; border-radius: 5px; color:
 .toast.err { border-color: rgba(211,84,63,.6); color: #ffd0c8; }
 @keyframes toastIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
 
+/* 商城 */
+.shop-wallet {
+  display: flex; justify-content: space-between; align-items: center; gap: 12px;
+  padding: 14px 16px; margin-bottom: 14px; background: rgba(0,0,0,.22);
+  border: 1px solid rgba(231,200,115,.22); border-radius: 12px; flex-wrap: wrap;
+}
+.shop-balance { font-size: 30px; font-weight: 800; color: var(--gold); }
+.shop-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+.shop-item {
+  display: flex; flex-direction: column; gap: 6px; padding: 14px;
+  background: rgba(0,0,0,.2); border: 1px solid rgba(231,200,115,.2); border-radius: 12px;
+}
+.shop-name { font-size: 13px; color: var(--muted); }
+.shop-diamonds { font-size: 20px; font-weight: 800; color: var(--gold); }
+.shop-bonus { font-size: 12px; color: #8fe0b4; }
+.shop-price { font-size: 15px; font-weight: 700; margin: 4px 0 8px; }
+.shop-tabs { display: flex; gap: 8px; margin-bottom: 14px; }
+.shop-tab {
+  border: 1px solid rgba(231,200,115,.28); background: rgba(255,255,255,.04);
+  color: var(--muted); border-radius: 999px; padding: 7px 16px; font-size: 13px; cursor: pointer;
+}
+.shop-tab.active { background: rgba(231,200,115,.16); border-color: rgba(231,200,115,.55); color: var(--gold); }
+.shop-desc { font-size: 12px; color: var(--muted); min-height: 32px; }
+.shop-section-title { margin: 18px 0 10px; font-size: 13px; color: var(--muted); letter-spacing: .5px; }
+.shop-inventory { display: flex; flex-direction: column; gap: 6px; }
+.inventory-row {
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 9px 12px; background: rgba(0,0,0,.2); border: 1px solid rgba(255,255,255,.07);
+  border-radius: 10px; font-size: 13px;
+}
+.inventory-row b { color: var(--gold); }
+
+.voice-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.voice-item {
+  display: flex; align-items: center; gap: 9px; text-align: left;
+  padding: 10px 12px; background: rgba(0,0,0,.2); border: 1px solid rgba(255,255,255,.08);
+  border-radius: 10px; color: var(--ink); font-size: 13px; cursor: pointer;
+}
+.voice-item:hover { border-color: rgba(231,200,115,.5); background: rgba(231,200,115,.08); }
+.voice-index {
+  flex: 0 0 auto; width: 20px; height: 20px; border-radius: 50%;
+  display: grid; place-items: center;
+  background: rgba(231,200,115,.15); color: var(--gold); font-size: 11px;
+}
+
 @media (max-width: 1100px) {
   .lobby-grid { grid-template-columns: 1fr 1fr; }
   .room-layout { grid-template-columns: 200px minmax(0,1fr); }

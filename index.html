@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>泸州大贰 · 网页客户端</title>
-  <link rel="stylesheet" href="style.css?v=3">
+  <link rel="stylesheet" href="style.css?v=6">
   <script src="protobuf.min.js"></script>
 </head>
 <body>
@@ -49,6 +49,8 @@
           </div>
         </div>
         <div class="topbar-actions">
+          <span id="lobby-diamonds" class="pill">钻石 --</span>
+          <button id="btn-lobby-shop" class="btn">商城</button>
           <button id="btn-lobby-history" class="btn">牌局历史</button>
           <button id="btn-logout" class="btn ghost">退出登录</button>
         </div>
@@ -163,6 +165,7 @@
         </div>
         <div class="room-header-actions">
           <span class="deadline" id="room-deadline"></span>
+          <button id="btn-voice" class="btn small">语音</button>
           <button id="btn-auto" class="btn small">托管：关</button>
           <button id="btn-room-history" class="btn small">牌局历史</button>
           <button id="btn-dissolve" class="btn small danger hidden">解散房间</button>
@@ -231,6 +234,6 @@
 
   <div id="modal-root"></div>
   <div id="toast-root"></div>
-  <script src="app.js?v=13"></script>
+  <script src="app.js?v=18"></script>
 </body>
 </html>

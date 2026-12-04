@@ -10,7 +10,7 @@ const TYPE_NAMES = [
   'GameState', 'GameResult', 'GameHand',
   'DiscardRequest', 'SelfDrawWinRequest', 'DeclareQuadRequest',
   'ClaimHuRequest', 'ClaimPengRequest', 'ClaimZhaoRequest', 'ClaimChiRequest',
-  'PassRequest', 'DeclareBaoRequest',
+  'PassRequest', 'DeclareBaoRequest', 'VoiceRequest', 'VoiceEvent',
   'GameHistoryListRequest', 'GameHistoryListResponse',
   'GameHistoryGetRequest', 'GameHistoryGetResponse',
   'GetProfileRequest', 'GetProfileResponse', 'UpdateProfileRequest', 'UpdateProfileResponse',
@@ -21,6 +21,14 @@ const TYPE_NAMES = [
   'RemoveCompetitionMemberRequest', 'RemoveCompetitionMemberResponse',
   'ListCompetitionsRequest', 'ListCompetitionsResponse', 'GetCompetitionRequest', 'GetCompetitionResponse',
   'CompetitionLeaderboardRequest', 'CompetitionLeaderboardResponse',
+  'ShopProduct', 'DiamondWallet', 'DiamondLedgerEntry',
+  'GetWalletRequest', 'GetWalletResponse',
+  'ListShopProductsRequest', 'ListShopProductsResponse',
+  'PayParams', 'CreateRechargeOrderRequest', 'CreateRechargeOrderResponse',
+  'RechargeOrder', 'GetRechargeOrderRequest', 'GetRechargeOrderResponse',
+  'ListRechargeOrdersRequest', 'ListRechargeOrdersResponse',
+  'InventoryItem', 'ListInventoryRequest', 'ListInventoryResponse',
+  'PurchaseItemRequest', 'PurchaseItemResponse',
 ];
 
 const OP_READY = 1;
@@ -34,12 +42,14 @@ const OP_CHI = 15;
 const OP_PASS = 16;
 const OP_ZHAO = 17;
 const OP_DECLARE_BAO = 19;
+const OP_VOICE = 20;
 const EV_ROOM = 100;
 const EV_START = 101;
 const EV_LOCATION_CONFLICT = 102;
 const EV_SNAPSHOT = 103;
 const EV_STATE = 200;
 const EV_RESULT = 201;
+const EV_VOICE = 202;
 
 const RANKS = ['', '一', '二', '三', '四', '五', '六', '七', '八', '九', '十'];
 const RANKS_UPPER = ['', '壹', '贰', '叁', '肆', '伍', '陆', '柒', '捌', '玖', '拾'];
@@ -62,6 +72,18 @@ const PATTERN_LABEL = {
   red_bottom: '红底', red_bottom_follow: '红底跟', hall_bottom_gui: '堂底归', qr_code: '二维码',
   bao_hu: '爆胡', sha_bao: '杀爆', ding_bao_hu: '顶爆胡',
 };
+// 预设语音：编号必须与 service 端 internal/match/voice.go 保持一致，
+// 音频文件位于 web-client/audio/voice-<id>.m4a。
+const VOICE_PRESETS = [
+  { id: 1, text: '快点吧，我等到花儿都谢了' },
+  { id: 2, text: '不好意思，我又胡了' },
+  { id: 3, text: '你的牌打得也太好了吧' },
+  { id: 4, text: '大家不要走，决战到天亮' },
+  { id: 5, text: '手气真差，一张好牌都没有' },
+  { id: 6, text: '碰！' },
+  { id: 7, text: '胡了！' },
+  { id: 8, text: '老板，给点力啊' },
+];
 
 /* ============================== 状态 ============================== */
 
@@ -98,9 +120,10 @@ const S = {
 };
 
 let protoRoot = null;
+let voiceAudio = null;
 const T = {};
 // proto 与 app.js 共用版本号：改协议后同时递增，避免浏览器命中旧缓存。
-const PROTO_VER = '13';
+const PROTO_VER = '15';
 
 /* ============================== 工具 ============================== */
 
@@ -189,7 +212,7 @@ async function loadProtos() {
     const clean = target.replace(/^api\/proto\//, '').replace(/^proto\//, '').split('?')[0];
     return `proto/${clean}?v=${PROTO_VER}`;
   };
-  await protoRoot.load(['common.proto', 'auth.proto', 'room.proto', 'game.proto', 'history.proto', 'competition.proto']
+  await protoRoot.load(['common.proto', 'auth.proto', 'room.proto', 'game.proto', 'history.proto', 'competition.proto', 'shop.proto']
     .map((name) => `proto/${name}?v=${PROTO_VER}`));
   for (const name of TYPE_NAMES) T[name] = protoRoot.lookupType(`daer.api.${name}`);
 }
@@ -317,6 +340,7 @@ async function enterLobby() {
   renderRecentRoom();
   loadLobbyStats();
   loadCompetitions();
+  refreshShopBalance();
 
   const savedMatch = stored('matchId');
   const savedRoom = stored('roomId');
@@ -912,6 +936,7 @@ function payloadTypeFor(op) {
     case OP_CHI: return 'ClaimChiRequest';
     case OP_PASS: return 'PassRequest';
     case OP_DECLARE_BAO: return 'DeclareBaoRequest';
+    case OP_VOICE: return 'VoiceRequest';
     default: throw new Error('未知操作码 ' + op);
   }
 }
@@ -949,6 +974,7 @@ function handleSocketMessage(msg) {
   else if (op === EV_SNAPSHOT) onRoomSnapshot(decode('RoomSnapshot', payload));
   else if (op === EV_STATE) onGameState(decode('GameState', payload));
   else if (op === EV_RESULT) onGameResult(decode('GameResult', payload));
+  else if (op === EV_VOICE) onVoiceEvent(decode('VoiceEvent', payload));
 }
 
 /* ============================== 事件 ============================== */
@@ -1013,6 +1039,33 @@ function onLocationConflict(event) {
   toast(text);
   log(text);
   syncLocationConfirmUI();
+}
+
+// onVoiceEvent 展示语音字幕并播放对应预设音频；无法播放时仅保留字幕提示。
+function onVoiceEvent(event) {
+  const id = Number(event.voiceId);
+  if (!id) return;
+  const name = event.nickname || playerName(Number(event.seat));
+  const text = `${name}：${event.text || ''}`;
+  log(text);
+  toast(text);
+  playVoice(id);
+}
+
+function playVoice(id) {
+  try {
+    if (voiceAudio) {
+      voiceAudio.pause();
+      voiceAudio = null;
+    }
+    const audio = new Audio(`audio/voice-${id}.m4a`);
+    audio.volume = 0.9;
+    voiceAudio = audio;
+    const pending = audio.play();
+    if (pending && pending.catch) pending.catch(() => {});
+  } catch (_) {
+    // 浏览器限制自动播放时忽略，字幕已经展示。
+  }
 }
 
 function onGameStart(event) {
@@ -1202,8 +1255,10 @@ function renderLog() {
 
 function meldEl(meld) {
   const kind = Number(meld.kind);
+  // 比牌整列是独立吃列且无来源座位，展示为「比」。
+  const label = kind === 5 && Number(meld.fromSeat) === -1 ? '比' : (MELD_LABEL[kind] || '?');
   const cards = (meld.cards || []).map((c) => cardEl(c, { small: true, static: true })).join('');
-  return `<div class="meld"><span class="meld-label">${MELD_LABEL[kind] || '?'}</span>${cards}</div>`;
+  return `<div class="meld"><span class="meld-label">${label}</span>${cards}</div>`;
 }
 
 function cardEl(card, options = {}) {
@@ -2061,6 +2116,208 @@ function showConfirm(text, onOk) {
   $('#modal-root [data-ok]').addEventListener('click', () => { closeModal(); onOk(); });
 }
 
+// showVoiceModal 展示预设语音列表，点击即发送到房间。
+function showVoiceModal() {
+  const items = VOICE_PRESETS.map((preset) => `<button class="voice-item" data-voice="${preset.id}">
+    <span class="voice-index">${preset.id}</span>
+    <span class="voice-text">${esc(preset.text)}</span>
+  </button>`).join('');
+  openModal(`<div class="modal-mask"><div class="modal">
+    <h2>语音</h2>
+    <div class="modal-sub">选择一条常用语音，房间内所有人都会听到</div>
+    <div class="voice-grid">${items}</div>
+    <div class="modal-actions"><button class="btn ghost" data-close>关闭</button></div>
+  </div></div>`);
+  $$('#modal-root [data-voice]').forEach((node) => {
+    node.addEventListener('click', () => {
+      if (sendOp(OP_VOICE, { voiceId: Number(node.dataset.voice) })) closeModal();
+    });
+  });
+}
+
+/* ============================== 商城 ============================== */
+
+function diamondTotal(product) {
+  return Number(product.diamonds || 0) + Number(product.bonusDiamonds || 0);
+}
+
+async function refreshShopBalance() {
+  const node = $('#lobby-diamonds');
+  if (!node || !S.session) return;
+  try {
+    const res = await rpc('shop_wallet_get', 'GetWalletRequest', 'GetWalletResponse', {});
+    node.textContent = `钻石 ${Number((res.wallet || {}).diamonds || 0)}`;
+  } catch (err) {
+    node.textContent = '钻石 --';
+  }
+}
+
+let shopTab = 'recharge';
+
+async function showShopModal(tab) {
+  if (tab) shopTab = tab;
+  openModal(`<div class="modal-mask"><div class="modal wide">
+    <h2>商城</h2>
+    <div class="modal-sub">充值钻石，或使用钻石购买道具</div>
+    <div id="shop-body" class="muted">加载中…</div>
+    <div class="modal-actions"><button class="btn ghost" data-close>关闭</button></div>
+  </div></div>`);
+  try {
+    const [walletRes, rechargeRes, itemRes, inventoryRes] = await Promise.all([
+      rpc('shop_wallet_get', 'GetWalletRequest', 'GetWalletResponse', {}),
+      rpc('shop_products_list', 'ListShopProductsRequest', 'ListShopProductsResponse', { kind: 'recharge' }),
+      rpc('shop_products_list', 'ListShopProductsRequest', 'ListShopProductsResponse', { kind: 'item' }),
+      rpc('shop_items_list', 'ListInventoryRequest', 'ListInventoryResponse', {}),
+    ]);
+    renderShop(
+      walletRes.wallet || {},
+      rechargeRes.products || [],
+      itemRes.products || [],
+      inventoryRes.items || [],
+    );
+  } catch (err) {
+    const body = $('#shop-body');
+    if (body) body.textContent = err.message || '加载失败';
+  }
+}
+
+function renderShop(wallet, rechargeProducts, itemProducts, inventory) {
+  const body = $('#shop-body');
+  if (!body) return;
+  const balance = Number(wallet.diamonds || 0);
+  const owned = new Map(inventory.map((item) => [item.productId, Number(item.quantity || 0)]));
+
+  const rechargeCards = rechargeProducts.map((p) => {
+    const total = diamondTotal(p);
+    const bonus = Number(p.bonusDiamonds || 0);
+    const price = (Number(p.priceFen || 0) / 100).toFixed(2).replace(/\.00$/, '');
+    return `<div class="shop-item">
+      <div class="shop-name">${esc(p.name || p.productId)}</div>
+      <div class="shop-diamonds">${total} 钻石</div>
+      ${bonus > 0 ? `<div class="shop-bonus">含赠送 ${bonus}</div>` : ''}
+      <div class="shop-price">¥${price}</div>
+      <button class="btn primary wide" data-buy="${esc(p.productId)}">充值</button>
+    </div>`;
+  }).join('');
+
+  const itemCards = itemProducts.map((p) => {
+    const price = Number(p.diamonds || 0);
+    const ownedCount = owned.get(p.productId) || 0;
+    const short = balance < price;
+    return `<div class="shop-item">
+      <div class="shop-name">${esc(p.name || p.productId)}</div>
+      <div class="shop-desc">${esc(p.description || '')}</div>
+      <div class="shop-diamonds">${price} 钻石</div>
+      <div class="muted">已拥有 ${ownedCount}</div>
+      <button class="btn ${short ? '' : 'primary'} wide" data-item="${esc(p.productId)}"
+        data-name="${esc(p.name || p.productId)}" data-price="${price}" ${short ? 'disabled' : ''}>
+        ${short ? '钻石不足' : '购买'}
+      </button>
+    </div>`;
+  }).join('');
+
+  const inventoryRows = inventory.map((item) => `<div class="inventory-row">
+      <span>${esc(item.name || item.productId)}</span>
+      <b>×${Number(item.quantity || 0)}</b>
+    </div>`).join('');
+
+  const panel = shopTab === 'recharge'
+    ? `<div class="shop-grid">${rechargeCards || '<p class="muted">暂无充值档位</p>'}</div>
+       <p class="hint">网页端仅用于本地联调；正式充值请在微信小程序内完成。</p>`
+    : `<div class="shop-grid">${itemCards || '<p class="muted">暂无道具商品</p>'}</div>
+       <h3 class="shop-section-title">我的道具</h3>
+       <div class="shop-inventory">${inventoryRows || '<p class="muted">暂无道具，购买后会出现在这里。</p>'}</div>`;
+
+  body.innerHTML = `
+    <div class="shop-wallet">
+      <div><span class="shop-balance">${balance}</span><span class="muted"> 钻石</span></div>
+      <div class="muted">累计充值 ${Number(wallet.totalRecharged || 0)}</div>
+    </div>
+    <div class="shop-tabs">
+      <button class="shop-tab ${shopTab === 'recharge' ? 'active' : ''}" data-tab="recharge">充值钻石</button>
+      <button class="shop-tab ${shopTab === 'item' ? 'active' : ''}" data-tab="item">道具商店</button>
+    </div>
+    ${panel}`;
+
+  $$('#modal-root [data-tab]').forEach((node) => {
+    node.addEventListener('click', () => {
+      shopTab = node.dataset.tab;
+      renderShop(wallet, rechargeProducts, itemProducts, inventory);
+    });
+  });
+  $$('#modal-root [data-buy]').forEach((node) => {
+    node.addEventListener('click', () => buyRecharge(node.dataset.buy, node));
+  });
+  $$('#modal-root [data-item]').forEach((node) => {
+    node.addEventListener('click', () => buyItem(node.dataset.item, node.dataset.name, Number(node.dataset.price)));
+  });
+}
+
+function buyItem(productId, name, price) {
+  showConfirm(`花费 ${price} 钻石购买「${name}」？`, async () => {
+    try {
+      const res = await rpc('shop_item_purchase', 'PurchaseItemRequest', 'PurchaseItemResponse', {
+        productId, quantity: 1,
+      });
+      toast(`购买成功：${res.productName} ×${Number(res.quantity || 1)}，余额 ${Number(res.balanceAfter || 0)} 钻石`);
+      await refreshShopBalance();
+      await showShopModal('item');
+    } catch (err) {
+      toast(err.message || '购买失败', true);
+    }
+  });
+}
+
+async function buyRecharge(productId, button) {
+  setLoading(button, true, '下单中…');
+  try {
+    const res = await rpc('shop_recharge_create', 'CreateRechargeOrderRequest', 'CreateRechargeOrderResponse', { productId });
+    if (res.mock || res.status === 'paid') {
+      toast(`充值成功，到账 ${Number(res.diamonds || 0) + Number(res.bonusDiamonds || 0)} 钻石`);
+      await refreshShopBalance();
+      await showShopModal();
+      return;
+    }
+    openModal(`<div class="modal-mask"><div class="modal">
+      <h2>等待支付</h2>
+      <div class="modal-sub">订单 ${esc(res.orderId)}，金额 ¥${(Number(res.amountFen || 0) / 100).toFixed(2)}</div>
+      <p class="hint">网页端无法调起微信支付，请在微信小程序内登录同一账号完成支付。</p>
+      <div class="modal-actions">
+        <button class="btn ghost" data-close>关闭</button>
+        <button class="btn primary" data-check>我已支付，刷新</button>
+      </div>
+    </div></div>`);
+    const check = $('#modal-root [data-check]');
+    if (check) {
+      check.addEventListener('click', async () => {
+        const paid = await pollRecharge(res.orderId);
+        if (paid) {
+          toast('充值已到账');
+          await refreshShopBalance();
+          await showShopModal();
+        } else {
+          toast('尚未到账，请稍后再试');
+        }
+      });
+    }
+  } catch (err) {
+    toast(err.message || '充值失败', true);
+  } finally {
+    setLoading(button, false);
+  }
+}
+
+async function pollRecharge(orderId) {
+  for (let i = 0; i < 5; i++) {
+    try {
+      const res = await rpc('shop_recharge_get', 'GetRechargeOrderRequest', 'GetRechargeOrderResponse', { orderId });
+      if (res.order && res.order.status === 'paid') return true;
+    } catch (_) { /* 轮询期间忽略单次失败 */ }
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+  return false;
+}
+
 /* ============================== 历史 ============================== */
 
 async function showHistoryModal() {
@@ -2156,13 +2413,16 @@ async function showHistoryDetail(roundId) {
       <td>${Number(p.seat) + 1}</td><td>${esc(p.nickname || '玩家')}</td>
       <td class="${deltaClass(p.delta)}">${fmtDelta(p.delta)}</td>
       <td class="${deltaClass(p.matchTotal)}">${fmtDelta(p.matchTotal)}</td></tr>`).join('');
-    const actions = (res.actions || []).map((a) => `<div class="action-line">
+    const actions = (res.actions || []).map((a) => {
+      const isCompare = a.type === 'chi' && a.detail === '比牌';
+      return `<div class="action-line">
       <span class="action-seq">${a.seq}</span>
-      <span class="action-type">${ACTION_LABEL[a.type] || a.type}</span>
+      <span class="action-type">${isCompare ? '比' : (ACTION_LABEL[a.type] || a.type)}</span>
       <span>${a.seat != null ? esc(playerName(a.seat)) : ''}${a.sourceSeat != null && Number(a.sourceSeat) >= 0 ? ' ← ' + esc(playerName(a.sourceSeat)) : ''}</span>
       ${(a.cards || []).map((c) => cardEl(c, { static: true })).join('')}
-      ${a.detail ? `<span class="muted">${esc(a.detail)}</span>` : ''}
-    </div>`).join('');
+      ${a.detail && !isCompare ? `<span class="muted">${esc(a.detail)}</span>` : ''}
+    </div>`;
+    }).join('');
     const compText = s.competitionId ? ` · 比赛 ${esc(s.competitionId)}` : '';
     const html = `<div class="modal-mask"><div class="modal wide">
       <h2>牌局详情</h2>
@@ -2231,6 +2491,7 @@ function bindEvents() {
   });
   $('#btn-lobby-history').addEventListener('click', showHistoryModal);
   $('#btn-lobby-history-2').addEventListener('click', showHistoryModal);
+  $('#btn-lobby-shop').addEventListener('click', () => showShopModal());
   $('#btn-room-history').addEventListener('click', showHistoryModal);
   $('#btn-competition-create').addEventListener('click', showCreateCompetitionModal);
   $('#btn-competition-join').addEventListener('click', showJoinCompetitionModal);
@@ -2239,6 +2500,7 @@ function bindEvents() {
   $('#btn-ready').addEventListener('click', toggleReady);
   $('#btn-location-confirm').addEventListener('click', confirmLocation);
   $('#btn-auto').addEventListener('click', toggleAuto);
+  $('#btn-voice').addEventListener('click', showVoiceModal);
   window.addEventListener('beforeunload', () => { S.intentionalClose = true; });
   setInterval(updateDeadlines, 500);
   document.addEventListener('keydown', (e) => {
