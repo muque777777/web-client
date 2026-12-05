@@ -7,7 +7,7 @@ const TYPE_NAMES = [
   'LocationConfirmRequest', 'LocationConflict', 'PlayerLocation', 'LocationConflictEvent', 'RoomSnapshot',
   'CreateRoomRequest', 'CreateRoomResponse', 'JoinRoomRequest', 'JoinRoomResponse',
   'DissolveRoomRequest', 'DissolveRoomResponse',
-  'GameState', 'GameResult', 'GameHand',
+  'GameState', 'GameResult',
   'DiscardRequest', 'SelfDrawWinRequest', 'DeclareQuadRequest',
   'ClaimHuRequest', 'ClaimPengRequest', 'ClaimZhaoRequest', 'ClaimChiRequest',
   'PassRequest', 'DeclareBaoRequest', 'VoiceRequest', 'VoiceEvent',
@@ -123,7 +123,7 @@ let protoRoot = null;
 let voiceAudio = null;
 const T = {};
 // proto 与 app.js 共用版本号：改协议后同时递增，避免浏览器命中旧缓存。
-const PROTO_VER = '15';
+const PROTO_VER = '17';
 
 /* ============================== 工具 ============================== */
 
@@ -2000,7 +2000,10 @@ function closeModal() {
 
 function showResultModal(result) {
   const isDraw = result.reason === 'draw';
-  const roundEnd = (result.hands || []).length > 0;
+  // 本局是否已结束以结束态 GameState 为准：结算广播前服务端会先下发 phase=finished；
+  // 血战中间胡牌时 phase 仍为 playing，应继续行牌。
+  const roundEnd = S.game?.phase === 'finished' || result.finalRound
+    || S.room?.status === 'between_rounds' || S.room?.status === 'waiting';
   const title = isDraw ? '黄庄结算' : (result.finalRound ? '本场结束' : '胡牌结算');
   const winnerName = isDraw ? '黄庄' : playerName(result.winnerSeat);
   const players = [...(S.room?.players || [])].sort((a, b) => Number(a.seat) - Number(b.seat));
@@ -2018,8 +2021,8 @@ function showResultModal(result) {
     </tr>`;
   }).join('');
 
-  let hands = result.hands || [];
-  if (!hands.length && S.game?.phase === 'finished') {
+  let hands = [];
+  if (S.game?.phase === 'finished') {
     // v3 起结算不再重复下发 hands，改由结束态 GameState 组装（手牌 + 翻牌）。
     hands = mergedPlayers(S.game).map((p) => ({
       seat: p.seat,
@@ -2392,7 +2395,7 @@ function renderHistoryList() {
       <span class="${deltaClass(r.myDelta)}">${fmtDelta(r.myDelta)}</span>
     </div>
     <div class="history-sub">
-      <span>${r.reason === 'draw' ? '黄庄' : '胡牌'}</span>
+      <span>${r.reason === 'draw' ? '黄庄' : (r.reason === 'aborted' ? '未完成' : '胡牌')}</span>
       <span>累计 ${fmtDelta(r.myMatchTotal)}</span>
       <span>${fmtTime(r.finishedAt)}</span>
     </div>
@@ -2426,7 +2429,7 @@ async function showHistoryDetail(roundId) {
     const compText = s.competitionId ? ` · 比赛 ${esc(s.competitionId)}` : '';
     const html = `<div class="modal-mask"><div class="modal wide">
       <h2>牌局详情</h2>
-      <div class="modal-sub">房间 ${esc(s.roomId || '')} · 第 ${s.round ?? 0}/${s.rounds ?? 0} 局 · ${s.reason === 'draw' ? '黄庄' : '胡牌'} · ${fmtTime(s.finishedAt)}${compText}</div>
+      <div class="modal-sub">房间 ${esc(s.roomId || '')} · 第 ${s.round ?? 0}/${s.rounds ?? 0} 局 · ${s.reason === 'draw' ? '黄庄' : (s.reason === 'aborted' ? '未完成' : '胡牌')} · ${fmtTime(s.finishedAt)}${compText}</div>
       <div class="result-score">
         <span class="score-pill">庄家 <b>${Number(res.dealerSeat) + 1}</b> 号位</span>
         <span class="score-pill">胡数 <b>${res.huShu ?? 0}</b></span>
