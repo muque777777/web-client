@@ -3,6 +3,8 @@
 /* ============================== 常量 ============================== */
 
 const TYPE_NAMES = [
+  'Control', 'Hello', 'Welcome', 'Heartbeat', 'Ack', 'Resume', 'GoAway', 'WireError',
+  'RoomCmd', 'LeaveRoomRequest', 'ResyncRequest', 'RoomEvent', 'RoomClosed', 'GameCmd',
   'RoomState', 'GameStartEvent', 'ReadyRequest',
   'LocationConfirmRequest', 'LocationConflict', 'PlayerLocation', 'LocationConflictEvent', 'RoomSnapshot',
   'CreateRoomRequest', 'CreateRoomResponse', 'JoinRoomRequest', 'JoinRoomResponse',
@@ -43,13 +45,6 @@ const OP_PASS = 16;
 const OP_ZHAO = 17;
 const OP_DECLARE_BAO = 19;
 const OP_VOICE = 20;
-const EV_ROOM = 100;
-const EV_START = 101;
-const EV_LOCATION_CONFLICT = 102;
-const EV_SNAPSHOT = 103;
-const EV_STATE = 200;
-const EV_RESULT = 201;
-const EV_VOICE = 202;
 
 const RANKS = ['', '一', '二', '三', '四', '五', '六', '七', '八', '九', '十'];
 const RANKS_UPPER = ['', '壹', '贰', '叁', '肆', '伍', '陆', '柒', '捌', '玖', '拾'];
@@ -58,7 +53,7 @@ const SPECIAL_PLAYS = [
   [8, '黑开'], [9, '困归'], [10, '红底'], [11, '堂底归'], [12, '二维码'], [13, '血战'],
 ];
 const STATUS_LABEL = { waiting: '等待准备', playing: '行牌中', between_rounds: '局间准备', dissolved: '已解散' };
-const PHASE_LABEL = { declaring: '爆牌声明', playing: '行牌', claiming: '响应中', finished: '本局结束' };
+const PHASE_LABEL = { declaring: '开局声明', playing: '行牌', claiming: '响应中', finished: '本局结束' };
 const MELD_LABEL = { 1: '碰', 2: '砍', 3: '招', 4: '垅', 5: '吃' };
 const ACTION_LABEL = {
   start: '开局', draw: '摸牌', discard: '打牌', keep: '过牌', quad: '招/垅',
@@ -87,17 +82,34 @@ const VOICE_PRESETS = [
 
 /* ============================== 状态 ============================== */
 
+// 后端地址默认跟随页面主机：本机访问用 127.0.0.1，局域网其他设备访问时自动指向同一台机器。
+const PAGE_HOST = (typeof location !== 'undefined' && location.hostname) || '127.0.0.1';
+
 const S = {
-  apiBase: 'http://127.0.0.1:7350',
-  serverKey: 'defaultkey',
+  apiBase: `http://${PAGE_HOST}:18080`,
+  wsBase: `ws://${PAGE_HOST}:18081`,
   session: null,
   socket: null,
   socketReady: false,
+  socketPending: false,
+  socketGen: 0,
+  replaced: false,
+  roomHintOffered: false,
   intentionalClose: false,
   reconnectTimer: null,
+  reconnectAttempts: 0,
   refreshTimer: null,
   cid: 0,
-  matchId: null,
+  sseq: 0,
+  epoch: 0,
+  lastSeq: 0,
+  resumeToken: '',
+  sessionId: '',
+  helloReady: false,
+  pendingIntent: null,
+  ackTimer: null,
+  heartbeatTimer: null,
+  lastServerMs: 0,
   roomId: null,
   room: null,
   game: null,
@@ -107,7 +119,7 @@ const S = {
   autoKey: '',
   autoReadyKey: '',
   logs: [],
-  history: { cursor: '', items: [], loading: false },
+  history: { cursor: '', items: [], loading: false, error: '', filters: { start: '', end: '', competitionId: '' } },
   competitions: [],
   competitionId: '',
   modal: null,
@@ -123,7 +135,7 @@ let protoRoot = null;
 let voiceAudio = null;
 const T = {};
 // proto 与 app.js 共用版本号：改协议后同时递增，避免浏览器命中旧缓存。
-const PROTO_VER = '17';
+const PROTO_VER = '20';
 
 /* ============================== 工具 ============================== */
 
@@ -152,11 +164,11 @@ function b64decode(text) {
 function encode(name, value = {}) {
   const type = T[name];
   if (!type) throw new Error(`未知消息类型 ${name}`);
-  return b64encode(type.encode(type.fromObject(value)).finish());
+  return type.encode(type.fromObject(value)).finish();
 }
-function decode(name, payload) {
+function decode(name, bytes) {
   const type = T[name];
-  return type.toObject(type.decode(b64decode(payload)), { longs: String, defaults: true });
+  return type.toObject(type.decode(bytes), { longs: String, defaults: true, oneofs: true });
 }
 function cardText(card) {
   // 小写牌显示 一~十，大写牌显示 壹~拾，不再加「大/小」前缀。
@@ -187,6 +199,13 @@ function toast(message, isError) {
   root.appendChild(node);
   setTimeout(() => node.remove(), 3200);
 }
+// setConnStatus 更新大厅顶部的实时连接状态指示。
+function setConnStatus(text, state) {
+  const node = $('#conn-status');
+  if (!node) return;
+  node.textContent = text;
+  node.dataset.state = state || '';
+}
 function log(message) {
   const time = new Date().toLocaleTimeString('zh-CN', { hour12: false });
   S.logs.unshift({ time, message });
@@ -197,6 +216,7 @@ function parseErrorText(text) {
   if (!text) return '请求失败';
   try {
     const data = JSON.parse(text);
+    if (data && data.error && typeof data.error === 'object') return String(data.error.message || data.error.code || text);
     const raw = data.message || data.error || text;
     return String(raw).replace(/^rpc error: code = \w+ desc = /, '');
   } catch (_) {
@@ -212,7 +232,7 @@ async function loadProtos() {
     const clean = target.replace(/^api\/proto\//, '').replace(/^proto\//, '').split('?')[0];
     return `proto/${clean}?v=${PROTO_VER}`;
   };
-  await protoRoot.load(['common.proto', 'auth.proto', 'room.proto', 'game.proto', 'history.proto', 'competition.proto', 'shop.proto']
+  await protoRoot.load(['common.proto', 'auth.proto', 'room.proto', 'game.proto', 'history.proto', 'competition.proto', 'shop.proto', 'wire.proto']
     .map((name) => `proto/${name}?v=${PROTO_VER}`));
   for (const name of TYPE_NAMES) T[name] = protoRoot.lookupType(`daer.api.${name}`);
 }
@@ -228,55 +248,185 @@ function setStored(key, value) {
   else sessionStorage.setItem('daer.' + key, value);
 }
 
-async function deviceAuth(server, key, deviceId) {
-  const username = 'web_' + deviceId.replace(/[^a-z0-9]/gi, '').slice(0, 12);
-  const res = await fetch(`${server}/v2/account/authenticate/device?create=true&username=${username}`, {
-    method: 'POST',
-    headers: { Authorization: 'Basic ' + btoa(key + ':'), 'Content-Type': 'application/json' },
-    body: JSON.stringify({ id: deviceId }),
-  });
+class ApiError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = Number(status) || 0;
+    this.retryAfter = 0;
+  }
+}
+
+function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
+
+let forcingRelogin = false;
+
+// forceRelogin 在凭证失效时统一清理本地会话并回到登录页，避免页面停留在按钮不可操作的状态。
+function forceRelogin(reason) {
+  if (forcingRelogin) return;
+  forcingRelogin = true;
+  setTimeout(() => { forcingRelogin = false; }, 1000);
+
+  closeSocket();
+  if (S.refreshTimer) clearInterval(S.refreshTimer);
+  S.refreshTimer = null;
+  S.session = null;
+  S.pendingIntent = null;
+  S.room = null;
+  S.game = null;
+  S.lastResult = null;
+  S.roomId = null;
+  S.epoch = 0;
+  S.lastSeq = 0;
+  S.resumeToken = '';
+  S.reconnectAttempts = 0;
+  S.auto = false;
+  S.replaced = false;
+  setConnStatus('实时连接：未登录', '');
+  ['auto', 'roomId', 'resumeToken', 'epoch', 'lastSeq'].forEach((key) => setStored(key, null));
+  setLoading($('#btn-login'), false);
+  showView('login');
+  $('#lobby-nickname').textContent = '未登录';
+  const message = reason || '登录已过期，请重新登录';
+  $('#login-error').textContent = message;
+  toast(message, true);
+}
+
+// apiFetch 统一处理 401：凭证失效时清理会话并回到登录页，其余状态码交给调用方解析。
+// 所有请求默认 10 秒超时，避免后端挂起时界面永久停留在加载状态。
+async function apiFetch(url, options = {}) {
+  const controller = new AbortController();
+  const timeoutMs = Number(options.timeoutMs || 0) || 10000;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let res;
+  try {
+    res = await fetch(url, { ...options, timeoutMs: undefined, signal: controller.signal });
+  } catch (err) {
+    if (err && err.name === 'AbortError') throw new ApiError('请求超时，请稍后重试', 0);
+    throw new ApiError('网络请求失败，请检查网络连接', 0);
+  } finally {
+    clearTimeout(timer);
+  }
+  if (res.status === 401) {
+    const text = await res.text();
+    forceRelogin('登录已过期，请重新登录');
+    throw new ApiError(parseErrorText(text) || '登录已过期，请重新登录', 401);
+  }
+  return res;
+}
+
+async function deviceLogin(server, deviceId) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  let res;
+  try {
+    res = await fetch(`${server}/api/v1/auth/device`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device_id: deviceId }),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err && err.name === 'AbortError') throw new ApiError('登录请求超时，请稍后重试', 0);
+    throw new ApiError('网络请求失败，请检查网络连接', 0);
+  } finally {
+    clearTimeout(timer);
+  }
   const text = await res.text();
-  if (!res.ok) throw new Error(parseErrorText(text));
+  if (res.status === 429) {
+    const err = new ApiError('登录过于频繁，请稍后重试', 429);
+    err.retryAfter = Number(res.headers.get('Retry-After')) || 0;
+    throw err;
+  }
+  if (!res.ok) throw new ApiError(parseErrorText(text), res.status);
   return JSON.parse(text);
 }
 
 async function rpc(name, requestType, responseType, payload = {}) {
   if (!S.session) throw new Error('未登录');
-  const res = await fetch(`${S.apiBase}/v2/rpc/${name}?unwrap=true`, {
+  const body = encode(requestType, payload);
+  const res = await apiFetch(`${S.apiBase}/api/v1/rpc/${name}`, {
     method: 'POST',
-    headers: { Authorization: `Bearer ${S.session.token}`, 'Content-Type': 'application/json' },
-    body: encode(requestType, payload),
+    headers: {
+      Authorization: `Bearer ${S.session.accessToken}`,
+      'Content-Type': 'application/x-protobuf',
+    },
+    body,
   });
-  const text = await res.text();
-  if (!res.ok) throw new Error(parseErrorText(text));
-  const unwrapped = text.trim().startsWith('"') ? JSON.parse(text) : text.trim();
-  return decode(responseType, unwrapped);
+  if (!res.ok) throw new ApiError(parseErrorText(await res.text()), res.status);
+  return decode(responseType, new Uint8Array(await res.arrayBuffer()));
 }
 
 async function refreshSession() {
-  if (!S.session) return;
-  const auth = await deviceAuth(S.apiBase, S.serverKey, S.session.deviceId);
-  S.session.token = auth.token;
+  if (!S.session || !S.session.refreshToken) return;
+  const res = await apiFetch(`${S.apiBase}/api/v1/auth/refresh`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ refresh_token: S.session.refreshToken }),
+  });
+  const text = await res.text();
+  if (!res.ok) throw new ApiError(parseErrorText(text), res.status);
+  const auth = JSON.parse(text);
+  S.session.accessToken = auth.access_token;
+  S.session.refreshToken = auth.refresh_token;
+  S.session.userId = auth.user_id;
+  S.session.sessionId = auth.session_id;
+}
+
+async function fetchWSTicket() {
+  const res = await apiFetch(`${S.apiBase}/api/v1/ws-ticket`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${S.session.accessToken}` },
+  });
+  const text = await res.text();
+  if (!res.ok) throw new ApiError(parseErrorText(text), res.status);
+  return JSON.parse(text).ticket;
+}
+
+// loginWithBackoff 对 429 做指数退避，避免批量登录时直接失败。
+async function loginWithBackoff(server, deviceId) {
+  const maxRetries = 4;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await deviceLogin(server, deviceId);
+    } catch (err) {
+      if (err.status !== 429 || attempt >= maxRetries) {
+        if (err.status === 429) throw new ApiError('登录过于频繁，请稍后重试', 429);
+        throw err;
+      }
+      const waitMs = err.retryAfter > 0
+        ? err.retryAfter * 1000
+        : Math.min(8000, 500 * Math.pow(2, attempt));
+      const delay = Math.round(waitMs * (0.85 + Math.random() * 0.3));
+      $('#login-error').textContent = `登录过于频繁，${Math.ceil(delay / 1000)} 秒后自动重试…`;
+      await sleep(delay);
+    }
+  }
 }
 
 async function doLogin() {
   const server = $('#login-server').value.trim().replace(/\/+$/, '');
-  const key = $('#login-key').value.trim();
+  let wsServer = $('#login-ws-server').value.trim().replace(/\/+$/, '');
   const enteredNickname = $('#login-nickname').value.trim();
-  if (!server || !key) throw new Error('请填写服务器地址与 Key');
+  if (!server) throw new Error('请填写服务器地址');
   if (!/^https?:\/\//.test(server)) throw new Error('服务器地址需以 http:// 或 https:// 开头');
+  if (!wsServer) wsServer = server.replace(/^http/, 'ws');
+  if (!/^wss?:\/\//.test(wsServer)) throw new Error('网关地址需以 ws:// 或 wss:// 开头');
 
   let deviceId = stored('deviceId');
   if (!deviceId) { deviceId = genDeviceId(); setStored('deviceId', deviceId); }
 
   setLoading($('#btn-login'), true, '登录中…');
   try {
-    const auth = await deviceAuth(server, key, deviceId);
+    const auth = await loginWithBackoff(server, deviceId);
     S.apiBase = server;
-    S.serverKey = key;
+    S.wsBase = wsServer;
     S.session = {
-      userId: '',
-      token: auth.token,
+      userId: auth.user_id || '',
+      accessToken: auth.access_token,
+      refreshToken: auth.refresh_token,
+      sessionId: auth.session_id || '',
+      expiresIn: Number(auth.expires_in || 900),
       deviceId,
       nickname: enteredNickname,
     };
@@ -292,8 +442,9 @@ async function doLogin() {
     S.session.nickname = nickname;
     setStored('nickname', nickname);
     setStored('server', server);
-    setStored('key', key);
+    setStored('wsBase', wsServer);
     setStored('auto', '1');
+    S.replaced = false;
 
     startTokenRefresh();
     await enterLobby();
@@ -304,13 +455,20 @@ async function doLogin() {
 
 function startTokenRefresh() {
   if (S.refreshTimer) clearInterval(S.refreshTimer);
+  const ttl = Number(S.session?.expiresIn || 900);
+  const every = Math.max(60, Math.floor(ttl * 0.6)) * 1000;
   S.refreshTimer = setInterval(async () => {
-    try { await refreshSession(); } catch (err) { console.warn('刷新 token 失败', err); }
-  }, 45000);
+    try {
+      await refreshSession();
+    } catch (err) {
+      // 401 已由 forceRelogin 处理；网络类错误下个周期继续尝试。
+      if (err.status !== 401) console.warn('刷新 token 失败', err);
+    }
+  }, every);
 }
 
 function logout() {
-  if (S.matchId && S.socket && S.socket.readyState === WebSocket.OPEN) {
+  if (S.socket && S.socket.readyState === WebSocket.OPEN) {
     try { closeSocket(); } catch (_) {}
   }
   if (S.refreshTimer) clearInterval(S.refreshTimer);
@@ -318,11 +476,16 @@ function logout() {
   S.session = null;
   S.room = null;
   S.game = null;
-  S.matchId = null;
   S.roomId = null;
+  S.epoch = 0;
+  S.lastSeq = 0;
+  S.resumeToken = '';
+  S.reconnectAttempts = 0;
   S.competitions = [];
   S.competitionId = '';
-  ['auto', 'matchId', 'roomId', 'nickname'].forEach((k) => setStored(k, null));
+  S.replaced = false;
+  setConnStatus('实时连接：未登录', '');
+  ['auto', 'roomId', 'resumeToken', 'nickname', 'epoch', 'lastSeq'].forEach((k) => setStored(k, null));
   showView('lobby');
   showView('login');
   $('#lobby-nickname').textContent = '未登录';
@@ -331,20 +494,28 @@ function logout() {
 /* ============================== 大厅 ============================== */
 
 async function enterLobby() {
+  S.apiBase = stored('server') || S.apiBase;
+  S.wsBase = stored('wsBase') || S.wsBase;
   showView('lobby');
+  clearPendingButtons();
   $('#lobby-nickname').textContent = S.session.nickname;
   $('#lobby-userid').textContent = S.session.userId;
   $('#lobby-avatar').textContent = (S.session.nickname || '我').slice(0, 1);
 
   buildSpecialPlays();
+  syncRulesForm();
   renderRecentRoom();
   loadLobbyStats();
   loadCompetitions();
   refreshShopBalance();
 
-  const savedMatch = stored('matchId');
+  // 登录且资料完善后立即建立常驻连接，大厅与房间共用。
+  ensureSocket();
+  // 位置相近校验需要坐标：登录后尽力获取并缓存，失败或拒绝授权则不上报。
+  requestGeoLocation();
+
   const savedRoom = stored('roomId');
-  if (savedMatch && savedRoom) {
+  if (savedRoom) {
     await resumeRoom();
   }
 }
@@ -373,6 +544,42 @@ function buildSpecialPlays() {
   ).join('');
 }
 
+// syncRulesForm 让建房规则表单联动：选择"不加底"时底分不可用，避免提交后被服务端拒绝。
+function syncRulesForm() {
+  const mode = $('#create-base-mode');
+  const score = $('#create-base-score');
+  if (!mode || !score) return;
+  if (mode.dataset.bound !== '1') {
+    mode.dataset.bound = '1';
+    mode.addEventListener('change', syncRulesForm);
+  }
+  const noBase = Number(mode.value) === 2;
+  score.disabled = noBase;
+  const field = score.closest('.field');
+  if (field) field.classList.toggle('muted', noBase);
+}
+
+// requestGeoLocation 在登录后尽量获取一次定位并缓存；浏览器拒绝授权或超时时静默跳过。
+function requestGeoLocation() {
+  if (!navigator.geolocation) return;
+  if (S.location && Date.now() - S.locationAt < 5 * 60 * 1000) return;
+  navigator.geolocation.getCurrentPosition(
+    (pos) => {
+      S.location = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+      S.locationAt = Date.now();
+    },
+    () => {},
+    { enableHighAccuracy: false, timeout: 4000, maximumAge: 300000 },
+  );
+}
+
+// geoCoords 返回可上报的坐标字段；未取得定位时返回空对象，服务端视为未提供。
+function geoCoords() {
+  const loc = S.location;
+  if (!loc || !Number.isFinite(loc.lat) || !Number.isFinite(loc.lng)) return {};
+  return { lat: loc.lat, lng: loc.lng };
+}
+
 function renderRecentRoom() {
   const roomId = stored('roomId');
   if (roomId) {
@@ -398,19 +605,17 @@ function readRulesForm() {
   };
 }
 
-// enterRoom 统一进房：创建、加入、刷新恢复都走这里。
-// 先用响应铺一个房间壳让房间页立即可渲染，权威数据随后由 RoomState 覆盖。
-function enterRoom(info, opts = {}) {
-  S.roomId = info.roomId;
-  S.matchId = info.matchId;
-  S.competitionId = info.competitionId || '';
+// enterRoomShell 先铺一个房间壳，权威数据由服务端 RoomState / RoomSnapshot 覆盖。
+function enterRoomShell(info = {}) {
+  S.roomId = info.roomId || S.roomId || '';
+  S.competitionId = info.competitionId || S.competitionId || '';
   S.room = {
-    roomId: info.roomId,
+    roomId: S.roomId,
     gameMode: info.gameMode || 'classic',
     maxPlayers: Number(info.maxPlayers || 3),
-    status: info.status || 'waiting',
+    status: 'waiting',
     rules: info.rules || {},
-    competitionId: info.competitionId || '',
+    competitionId: S.competitionId,
     players: [],
     currentRound: 0,
     totalDeltas: [],
@@ -421,80 +626,88 @@ function enterRoom(info, opts = {}) {
   S.lastResult = null;
   S.selectedCard = null;
   S.logs = [];
-  setStored('roomId', info.roomId);
-  setStored('matchId', info.matchId);
   showView('room');
   renderRoom();
-  openRoomSocket();
-  if (opts.toast) toast(opts.toast);
 }
 
-// resumeRoom 用本地房间号重新校验并恢复房间，房间不存在时清理本地记录。
+// beginIntent 记录本次连接要执行的房间动作，WebSocket 收到 Welcome 后发送。
+function beginIntent(intent, opts = {}) {
+  S.pendingIntent = intent;
+  S.reconnectAttempts = 0;
+  enterRoomShell({
+    roomId: intent.roomId,
+    competitionId: intent.req ? intent.req.competitionId : '',
+  });
+  if (opts.toast) toast(opts.toast);
+  // 常驻连接已就绪时直接复用；否则等待 Welcome 后由 onSocketReady 发送。
+  if (S.helloReady && S.socket && S.socket.readyState === WebSocket.OPEN) {
+    onSocketReady();
+    return;
+  }
+  ensureSocket();
+}
+
+// ensureSocket 确保存在一条常驻连接；已连接或正在连接时不重复建连。
+function ensureSocket() {
+  if (!S.session || S.replaced) return false;
+  if (S.socketPending) return true;
+  if (S.socket && (S.socket.readyState === WebSocket.CONNECTING || S.socket.readyState === WebSocket.OPEN)) {
+    return true;
+  }
+  openRoomSocket();
+  return true;
+}
+
+// resumeRoom 用本地房间号与 resume_token 恢复；失败时由服务端错误清理本地记录。
 async function resumeRoom() {
   const roomId = stored('roomId');
   if (!roomId || !S.session) return false;
-  try {
-    const res = await rpc('room_join', 'JoinRoomRequest', 'JoinRoomResponse', { roomId });
-    enterRoom(res);
-    return true;
-  } catch (err) {
-    if (/room not found|ROOM_NOT_FOUND/i.test(String(err.message || ''))) {
-      setStored('roomId', null);
-      setStored('matchId', null);
-      toast('上次的房间已结束', true);
-    }
-    return false;
-  }
+  S.resumeToken = stored('resumeToken') || '';
+  S.epoch = Number(stored('epoch') || 0);
+  S.lastSeq = Number(stored('lastSeq') || 0);
+  beginIntent({ kind: 'resume', roomId });
+  return true;
 }
 
 async function createRoom() {
-  setLoading($('#btn-create'), true, '创建中…');
-  try {
-    const competitionId = $('#create-competition').value || '';
-    const res = await rpc('room_create', 'CreateRoomRequest', 'CreateRoomResponse', {
+  if (!S.session) return toast('请先登录', true);
+  if ($('#btn-create') && $('#btn-create').disabled) return;
+  const competitionId = $('#create-competition').value || '';
+  markPending('#btn-create');
+  beginIntent({
+    kind: 'create',
+    req: {
       gameMode: 'classic',
       rounds: Number($('#create-rounds').value),
       rules: readRulesForm(),
       competitionId,
-    });
-    enterRoom(res, { toast: `房间 ${res.roomId} 创建成功` });
-  } catch (err) {
-    toast(err.message, true);
-  } finally {
-    setLoading($('#btn-create'), false);
-  }
+      ...geoCoords(),
+    },
+  }, { toast: '正在创建房间…' });
 }
 
 async function joinRoom() {
+  if ($('#btn-join') && $('#btn-join').disabled) return;
   const code = $('#join-code').value.trim();
   if (!/^\d{6}$/.test(code)) return toast('请输入 6 位数字房间号', true);
-  setLoading($('#btn-join'), true, '加入中…');
-  try {
-    const res = await rpc('room_join', 'JoinRoomRequest', 'JoinRoomResponse', { roomId: code });
-    enterRoom(res, { toast: `已加入房间 ${res.roomId}` });
-  } catch (err) {
-    toast(err.message, true);
-  } finally {
-    setLoading($('#btn-join'), false);
-  }
+  markPending('#btn-join');
+  beginIntent({ kind: 'join', roomId: code, ...geoCoords() }, { toast: `正在加入房间 ${code}…` });
 }
 
-async function dissolveRoom() {
+function dissolveRoom() {
   if (!S.roomId) return;
   if (!confirm('确定解散当前房间吗？未打满的场将提前结束。')) return;
-  try {
-    await rpc('room_dissolve', 'DissolveRoomRequest', 'DissolveRoomResponse', { roomId: S.roomId });
-    toast('房间已解散');
-  } catch (err) {
-    toast(err.message, true);
-  }
+  sendRoomCmd('dissolve', 'DissolveRoomRequest', { roomId: S.roomId });
 }
 
 function leaveRoom() {
-  if (S.room && S.room.status === 'playing') {
-    if (!confirm('本局正在进行，确定退出房间吗？')) return;
+  if (S.room && S.room.status === 'playing'
+    && !confirm('本局正在进行，退出后座位会保留，可在大厅点「回到上次房间」继续。确定退出吗？')) {
+    return;
   }
-  closeSocket();
+  // 无论是否对局中，离开都必须通知服务端并清空恢复信息，否则后续 RoomState / Welcome 会把玩家拉回房间。
+  if (S.roomId) sendRoomCmd('leave', 'LeaveRoomRequest', { roomId: S.roomId });
+  S.auto = false;
   clearRoomState();
   showView('lobby');
   renderRecentRoom();
@@ -504,15 +717,20 @@ function clearRoomState() {
   S.room = null;
   S.game = null;
   S.lastResult = null;
-  S.matchId = null;
   S.roomId = null;
   S.competitionId = '';
+  S.epoch = 0;
+  S.lastSeq = 0;
+  S.resumeToken = '';
   S.selectedCard = null;
   S.locationModalOpen = false;
   S.locationConfirmSent = false;
   S.logs = [];
+  S.pendingIntent = null;
   setStored('roomId', null);
-  setStored('matchId', null);
+  setStored('resumeToken', null);
+  setStored('epoch', null);
+  setStored('lastSeq', null);
   renderLog();
 }
 
@@ -811,116 +1029,256 @@ async function loadCompetitionLeaderboard(id) {
 
 /* ============================== WebSocket ============================== */
 
-function openRoomSocket() {
-  closeSocket();
+const KIND_CONTROL = 1;
+const KIND_ROOM = 2;
+const KIND_GAME = 3;
+
+// openRoomSocket 先取一次性 ticket，再建立二进制 WebSocket。大厅与房间共用这一条连接。
+async function openRoomSocket() {
+  if (!S.session) { toast('请先登录', true); return false; }
+  if (S.replaced) {
+    toast('账号已在其他端登录，请刷新页面重新登录', true);
+    return false;
+  }
+  if (S.socket && (S.socket.readyState === WebSocket.CONNECTING || S.socket.readyState === WebSocket.OPEN)) {
+    return true;
+  }
+  if (S.socketPending) return true;
+
+  const gen = ++S.socketGen;
+  S.socketPending = true;
   S.intentionalClose = false;
-  const wsBase = S.apiBase.replace(/^http/, 'ws');
-  const url = `${wsBase}/ws?token=${encodeURIComponent(S.session.token)}&format=json&status=true`;
+  S.helloReady = false;
+  S.socketReady = false;
+  setConnStatus('实时连接：连接中', 'pending');
+
+  let ticket;
+  try {
+    ticket = await fetchWSTicket();
+  } catch (err) {
+    if (gen === S.socketGen) S.socketPending = false;
+    if (err.status === 401) return false; // forceRelogin 已回登录页
+    // 403：资料未完善等不可恢复原因，不重连，避免刷票据。
+    if (err.status === 403) {
+      setConnStatus('实时连接：资料未完善', 'error');
+      toast(err.message, true);
+      return false;
+    }
+    setConnStatus('实时连接：连接失败', 'error');
+    toast('获取连接票据失败：' + err.message, true);
+    scheduleReconnect();
+    return false;
+  }
+  if (gen !== S.socketGen || !S.session) {
+    if (gen === S.socketGen) S.socketPending = false;
+    return false;
+  }
+  S.socketPending = false;
+
+  const wsBase = S.wsBase || S.apiBase.replace(/^http/, 'ws');
   let ws;
   try {
-    ws = new WebSocket(url);
+    // ticket 走 WebSocket 子协议而不是 URL 查询串，避免被代理/访问日志记录后重放。
+    ws = new WebSocket(`${wsBase}/ws`, [`daer-ticket.${ticket}`]);
   } catch (err) {
+    setConnStatus('实时连接：连接失败', 'error');
     toast('无法连接实时对局：' + err.message, true);
-    return;
+    scheduleReconnect();
+    return false;
   }
+  ws.binaryType = 'arraybuffer';
   S.socket = ws;
   S.socketReady = false;
 
-  ws.onopen = async () => {
+  ws.onopen = () => {
+    if (S.socket !== ws) return;
     S.socketReady = true;
-    await ensureLocation();
-    joinMatch();
+    setConnStatus('实时连接：握手中', 'pending');
+    sendControl('hello', 'Hello', {
+      protocolVersion: 1,
+      clientVersion: 'web-client',
+      deviceId: S.session.deviceId || '',
+    });
   };
   ws.onmessage = (event) => {
-    try { handleSocketMessage(JSON.parse(event.data)); } catch (err) { console.error('处理消息失败', err); }
+    if (S.socket !== ws) return;
+    processWSMessage(event.data);
   };
-  ws.onclose = () => {
+  ws.onclose = (event) => {
+    if (S.socket !== ws) return;
+    S.socket = null;
     S.socketReady = false;
+    S.helloReady = false;
+    stopSocketTimers();
     if (S.intentionalClose) return;
+    // 4001：账号在别处建立了新连接，本端不再重连。
+    if (event && event.code === 4001) { handleSessionReplaced(); return; }
+    // 4000：服务端要求本端下线（如主动登出），不重连。
+    if (event && event.code === 4000) { setConnStatus('实时连接：已断开', 'error'); return; }
     if (S.room && S.room.status === 'dissolved') return;
-    toast('与房间的连接已断开，正在重连…', true);
+    setConnStatus('实时连接：重连中', 'warn');
+    toast(S.roomId ? '与服务器的连接已断开，正在重连…' : '实时连接已断开，正在重连…', true);
     scheduleReconnect();
   };
   ws.onerror = () => { /* onclose 统一处理 */ };
+  return true;
+}
+
+// handleSessionReplaced 处理同账号新连接顶替：停止重连并引导重新登录，
+// 避免停留在"大厅按钮可点但一发就失败"的死界面。
+function handleSessionReplaced() {
+  S.replaced = true;
+  S.intentionalClose = true;
+  S.reconnectAttempts = 0;
+  if (S.reconnectTimer) { clearTimeout(S.reconnectTimer); S.reconnectTimer = null; }
+  S.pendingIntent = null;
+  setConnStatus('实时连接：已在其他端登录', 'error');
+  forceRelogin('账号已在其他端登录，请重新登录');
 }
 
 function closeSocket() {
   S.intentionalClose = true;
+  // 递增代次，取消尚未完成的换票/建连流程。
+  S.socketGen += 1;
+  S.socketPending = false;
   if (S.reconnectTimer) { clearTimeout(S.reconnectTimer); S.reconnectTimer = null; }
+  stopSocketTimers();
   if (S.socket) {
     try { S.socket.close(); } catch (_) {}
   }
   S.socket = null;
   S.socketReady = false;
+  S.helloReady = false;
 }
 
-// ensureLocation 获取并缓存经纬度，供进房时上报做位置相近判定。
-// 无定位能力、拒绝授权或超时都返回 null，服务端会跳过该玩家的位置判定。
-function ensureLocation() {
-  if (S.location && Date.now() - S.locationAt < 5 * 60 * 1000) {
-    return Promise.resolve(S.location);
-  }
-  if (!navigator.geolocation) return Promise.resolve(null);
-  return new Promise((resolve) => {
-    const finish = (pos) => {
-      if (pos && pos.coords) {
-        S.location = { lat: pos.coords.latitude, lng: pos.coords.longitude };
-        S.locationAt = Date.now();
-        resolve(S.location);
-        return;
-      }
-      resolve(null);
-    };
-    const timer = setTimeout(() => finish(null), 6000);
-    navigator.geolocation.getCurrentPosition(
-      (pos) => { clearTimeout(timer); finish(pos); },
-      () => { clearTimeout(timer); finish(null); },
-      { enableHighAccuracy: false, timeout: 5000, maximumAge: 5 * 60 * 1000 },
-    );
-  });
+function stopSocketTimers() {
+  if (S.ackTimer) { clearInterval(S.ackTimer); S.ackTimer = null; }
+  if (S.heartbeatTimer) { clearInterval(S.heartbeatTimer); S.heartbeatTimer = null; }
 }
 
-function joinMatch() {
-  if (!S.socket || !S.matchId) return;
-  S.cid += 1;
-  const body = { match_id: S.matchId };
-  if (S.location) {
-    body.metadata = {
-      lat: S.location.lat.toFixed(6),
-      lng: S.location.lng.toFixed(6),
-    };
-  }
-  S.socket.send(JSON.stringify({ cid: String(S.cid), match_join: body }));
-}
+const RECONNECT_MAX_ATTEMPTS = 8;
 
 function scheduleReconnect() {
   if (S.reconnectTimer) return;
-  if (!S.session || !S.matchId) return;
+  // 大厅也保持常驻连接，因此不再要求 S.roomId。
+  if (!S.session || S.intentionalClose || S.replaced) return;
+  if (S.reconnectAttempts >= RECONNECT_MAX_ATTEMPTS) {
+    toast('无法恢复与服务器的连接，请刷新页面重试', true);
+    setConnStatus('实时连接：连接失败', 'error');
+    return;
+  }
+  const attempt = S.reconnectAttempts;
+  S.reconnectAttempts += 1;
+  const base = Math.min(30000, 1000 * Math.pow(2, attempt));
+  const delay = Math.round(base * (0.85 + Math.random() * 0.3));
   S.reconnectTimer = setTimeout(async () => {
     S.reconnectTimer = null;
+    if (!S.session || S.intentionalClose || S.replaced) return;
     try {
       await refreshSession();
-      openRoomSocket();
     } catch (err) {
-      scheduleReconnect();
+      if (err.status === 401) return; // forceRelogin 已回登录页
+      // 网络类错误仍尝试直接换票连接。
     }
-  }, 2000);
+    if (!S.session || S.intentionalClose || S.replaced) return;
+    await openRoomSocket();
+  }, delay);
 }
 
-function sendOp(type, payload = {}) {
-  if (!S.socket || S.socket.readyState !== WebSocket.OPEN) {
+function varintSize(n) {
+  let size = 1;
+  while (n > 127) { n >>>= 7; size++; }
+  return size;
+}
+function writeUvarint(buf, off, n) {
+  while (n > 127) { buf[off++] = (n & 127) | 128; n >>>= 7; }
+  buf[off] = n;
+}
+function readUvarint(buf, off) {
+  let value = 0;
+  let shift = 0;
+  for (let i = off; i < buf.length; i++) {
+    const b = buf[i];
+    value |= (b & 127) << shift;
+    if ((b & 128) === 0) return [value >>> 0, i + 1];
+    shift += 7;
+    if (shift > 35) break;
+  }
+  return [-1, off];
+}
+function writeU16(buf, off, v) { buf[off] = (v >>> 8) & 255; buf[off + 1] = v & 255; }
+function readU16(buf, off) { return (buf[off] << 8) | buf[off + 1]; }
+function writeU32(buf, off, v) {
+  buf[off] = (v >>> 24) & 255; buf[off + 1] = (v >>> 16) & 255;
+  buf[off + 2] = (v >>> 8) & 255; buf[off + 3] = v & 255;
+}
+function readU32(buf, off) {
+  return (((buf[off] << 24) | (buf[off + 1] << 16) | (buf[off + 2] << 8) | buf[off + 3]) >>> 0);
+}
+
+function nextMsgId() {
+  S.cid += 1;
+  return `c${Date.now().toString(36)}-${S.cid}`;
+}
+
+// sendFrame 按 8 字节定长帧头 + uvarint 长度前缀发送一帧。
+function sendFrame(kind, payloadType, value) {
+  if (!S.socket || S.socket.readyState !== WebSocket.OPEN) return false;
+  const payload = encode(payloadType, value);
+  S.sseq = (S.sseq + 1) >>> 0;
+  const frame = new Uint8Array(8 + payload.length);
+  frame[0] = 1;
+  frame[1] = kind;
+  writeU16(frame, 2, S.epoch & 0xffff);
+  writeU32(frame, 4, S.sseq);
+  frame.set(payload, 8);
+  const prefix = varintSize(frame.length);
+  const out = new Uint8Array(prefix + frame.length);
+  writeUvarint(out, 0, frame.length);
+  out.set(frame, prefix);
+  S.socket.send(out);
+  return true;
+}
+
+function sendControl(command, type, payload = {}) {
+  return sendFrame(KIND_CONTROL, 'Control', { [command]: payload });
+}
+
+function sendRoomCmd(command, payloadType, payload = {}) {
+  if (!S.socketReady) {
     toast('连接尚未就绪，请稍后重试', true);
     return false;
   }
-  S.socket.send(JSON.stringify({
-    match_data_send: {
-      match_id: S.matchId,
-      op_code: type,
-      data: encode(payloadTypeFor(type), payload),
-      reliable: true,
-    },
-  }));
-  return true;
+  return sendFrame(KIND_ROOM, 'RoomCmd', { clientMsgId: nextMsgId(), [command]: payload });
+}
+
+const OP_FIELD = {
+  // protobuf.js 的 fromObject 只识别 camelCase 字段名，多词 oneof 字段必须用驼峰。
+  [OP_READY]: 'ready',
+  [OP_LOCATION_CONFIRM]: 'locationConfirm',
+  [OP_DISCARD]: 'discard',
+  [OP_SELF_WIN]: 'selfDrawWin',
+  [OP_QUAD]: 'declareQuad',
+  [OP_HU]: 'claimHu',
+  [OP_PENG]: 'claimPeng',
+  [OP_CHI]: 'claimChi',
+  [OP_ZHAO]: 'claimZhao',
+  [OP_PASS]: 'pass',
+  [OP_DECLARE_BAO]: 'declareBao',
+  [OP_VOICE]: 'voice',
+};
+
+function sendOp(type, payload = {}) {
+  if (!S.socket || !S.helloReady) {
+    toast('连接尚未就绪，请稍后重试', true);
+    return false;
+  }
+  const field = OP_FIELD[type];
+  if (!field) throw new Error('未知操作码 ' + type);
+  if (field === 'ready' || field === 'locationConfirm') {
+    return sendRoomCmd(field, payloadTypeFor(type), payload);
+  }
+  return sendFrame(KIND_GAME, 'GameCmd', { clientMsgId: nextMsgId(), [field]: payload });
 }
 
 function payloadTypeFor(op) {
@@ -941,40 +1299,225 @@ function payloadTypeFor(op) {
   }
 }
 
-function handleSocketMessage(msg) {
-  if (msg.error) {
-    const text = msg.error.message || JSON.stringify(msg.error);
-    const fatal = /match not found|match_not_found|not found/i.test(text);
-    if (fatal) {
-      // 房间已被服务端销毁（解散/超时）：停止重连并清理本地房间，回到大厅。
-      closeSocket();
-      clearRoomState();
-      showView('lobby');
-      renderRecentRoom();
-      toast('房间已结束', true);
-      return;
+async function processWSMessage(data) {
+  let buf;
+  try {
+    if (data instanceof ArrayBuffer) buf = new Uint8Array(data);
+    else if (data instanceof Blob) buf = new Uint8Array(await data.arrayBuffer());
+    else return;
+  } catch (err) {
+    console.error('读取消息失败', err);
+    return;
+  }
+  let off = 0;
+  while (off < buf.length) {
+    const [size, next] = readUvarint(buf, off);
+    if (size <= 0 || next + size > buf.length) break;
+    handleFrame(buf.subarray(next, next + size));
+    off = next + size;
+  }
+}
+
+function handleFrame(frame) {
+  if (frame.length < 8 || frame[0] !== 1) return;
+  const kind = frame[1];
+  const epoch = readU16(frame, 2);
+  const seq = readU32(frame, 4);
+  const payload = frame.subarray(8);
+  if (epoch > 0 && epoch !== S.epoch) {
+    S.epoch = epoch;
+    S.lastSeq = 0;
+  }
+  if (kind === KIND_CONTROL) {
+    handleControl(payload);
+    return;
+  }
+  if (seq > 0) {
+    S.lastSeq = seq;
+    setStored('epoch', String(epoch));
+    setStored('lastSeq', String(seq));
+    startAckTimer();
+  }
+  handleRoomEvent(decode('RoomEvent', payload));
+}
+
+function startAckTimer() {
+  if (S.ackTimer) return;
+  S.ackTimer = setInterval(() => {
+    if (S.socketReady && S.helloReady) sendControl('ack', 'Ack', { epoch: S.epoch, seq: S.lastSeq });
+  }, 1500);
+}
+
+function startHeartbeat(intervalMs) {
+  if (S.heartbeatTimer) {
+    clearInterval(S.heartbeatTimer);
+    S.heartbeatTimer = null;
+  }
+  // 0 表示连接保活由服务端主动 Ping/Pong 负责，客户端无需发送心跳。
+  const every = Number(intervalMs) || 0;
+  if (every <= 0) return;
+  S.heartbeatTimer = setInterval(() => {
+    if (S.socketReady && S.helloReady) sendControl('heartbeat', 'Heartbeat', { clientMs: Date.now() });
+  }, Math.max(5000, every));
+}
+
+function handleControl(payload) {
+  const ctl = decode('Control', payload);
+  switch (ctl.body) {
+    case 'welcome': {
+      S.sessionId = ctl.welcome.sessionId || '';
+      S.lastServerMs = Number(ctl.welcome.serverMs) || 0;
+      S.helloReady = true;
+      setConnStatus('实时连接：在线', 'ok');
+      const reconnected = S.reconnectAttempts > 0;
+      S.reconnectAttempts = 0;
+      if (reconnected) {
+        toast('连接已恢复');
+        log('连接已恢复');
+      }
+      startHeartbeat(ctl.welcome.heartbeatIntervalMs);
+      // 换设备登录时本地没有房间信息，但服务端仍保留座位：自动恢复，避免丢失牌局。
+      const hintRoom = ctl.welcome.roomId || '';
+      if (hintRoom && !S.room && !S.pendingIntent && !stored('roomId') && !S.roomHintOffered) {
+        S.roomHintOffered = true;
+        S.resumeToken = '';
+        S.epoch = 0;
+        S.lastSeq = 0;
+        setStored('roomId', hintRoom);
+        beginIntent({ kind: 'resume', roomId: hintRoom }, { toast: `检测到未结束的房间 ${hintRoom}，正在恢复…` });
+      }
+      onSocketReady();
+      break;
     }
-    toast(text, true);
-    // 托管状态下打牌被拒时，换一张候选牌重试，避免同一局面卡死。
-    if (S.auto && S.game && S.game.phase === 'playing'
-      && Number(S.game.currentSeat) === Number(S.game.selfSeat)) {
-      S.autoKey = '';
-      S.autoLoop = (Number(S.autoLoop) || 0) + 1;
-      setTimeout(autoAct, autoDelay());
+    case 'heartbeat':
+      S.lastServerMs = Number(ctl.heartbeat.serverMs) || 0;
+      break;
+    case 'go_away':
+      toast('服务器请求重连…', true);
+      closeSocket();
+      S.intentionalClose = false;
+      scheduleReconnect();
+      break;
+    case 'error':
+      handleWireError(ctl.error);
+      break;
+    default:
+      break;
+  }
+}
+
+function onSocketReady() {
+  const intent = S.pendingIntent;
+  S.pendingIntent = null;
+  if (intent) {
+    if (intent.kind === 'create') {
+      sendRoomCmd('create', 'CreateRoomRequest', intent.req);
+    } else if (intent.kind === 'join') {
+      const geo = Number.isFinite(intent.lat) ? { lat: intent.lat, lng: intent.lng } : geoCoords();
+      sendRoomCmd('join', 'JoinRoomRequest', { roomId: intent.roomId, ...geo });
+    } else if (intent.kind === 'resume') {
+      sendControl('resume', 'Resume', {
+        roomId: intent.roomId, epoch: S.epoch, lastSeq: S.lastSeq, resumeToken: S.resumeToken || '',
+      });
     }
     return;
   }
-  const data = msg.match_data;
-  if (!data) return;
-  const op = Number(data.op_code);
-  const payload = data.data || '';
-  if (op === EV_ROOM) onRoomState(decode('RoomState', payload));
-  else if (op === EV_START) onGameStart(decode('GameStartEvent', payload));
-  else if (op === EV_LOCATION_CONFLICT) onLocationConflict(decode('LocationConflictEvent', payload));
-  else if (op === EV_SNAPSHOT) onRoomSnapshot(decode('RoomSnapshot', payload));
-  else if (op === EV_STATE) onGameState(decode('GameState', payload));
-  else if (op === EV_RESULT) onGameResult(decode('GameResult', payload));
-  else if (op === EV_VOICE) onVoiceEvent(decode('VoiceEvent', payload));
+  if (S.roomId) {
+    sendControl('resume', 'Resume', {
+      roomId: S.roomId, epoch: S.epoch, lastSeq: S.lastSeq, resumeToken: S.resumeToken || '',
+    });
+  }
+}
+
+function handleWireError(err) {
+  const code = Number(err.code) || 0;
+  const text = err.message || `操作失败（错误码 ${code}）`;
+  console.warn('服务端错误', code, err.message);
+
+  if (code >= 1000 && code < 2000) {
+    toast(text, true);
+    closeSocket();
+    S.intentionalClose = false;
+    scheduleReconnect();
+    return;
+  }
+  // 2003：仍在上一个房间里（如行牌中退出但座位保留），保留恢复信息并提示回到原房间。
+  if (code === 2003 && stored('roomId')) {
+    toast('你还在上一个房间中，请点「回到上次房间」继续，或等本局结束', true);
+    S.room = null;
+    S.game = null;
+    S.lastResult = null;
+    S.selectedCard = null;
+    S.roomId = null;
+    showView('lobby');
+    renderRecentRoom();
+    return;
+  }
+  const roomGone = [2001, 2002, 2003, 2005, 2006].includes(code);
+  if (roomGone) {
+    // 房间已不存在/已解散时避免把英文原文（room not found）直接弹给用户。
+    const friendly = (code === 2001 || code === 2006) ? '房间已不存在或已结束，已回到大厅' : text;
+    toast(friendly, true);
+    clearRoomState();
+    showView('lobby');
+    renderRecentRoom();
+    return;
+  }
+  // 2007 在房间壳阶段（还没有任何玩家数据）说明进房/恢复被拒，回大厅避免卡在空房间。
+  if (code === 2007 && S.room && (!S.room.players || S.room.players.length === 0)) {
+    toast(text, true);
+    clearRoomState();
+    showView('lobby');
+    renderRecentRoom();
+    return;
+  }
+  toast(text, true);
+  // 托管状态下打牌被拒时，换一张候选牌重试，避免同一局面卡死。
+  if (S.auto && S.game && S.game.phase === 'playing'
+    && Number(S.game.currentSeat) === Number(S.game.selfSeat)) {
+    S.autoKey = '';
+    S.autoLoop = (Number(S.autoLoop) || 0) + 1;
+    setTimeout(autoAct, autoDelay());
+  }
+}
+
+function handleRoomEvent(ev) {
+  switch (ev.body) {
+    case 'room':
+      onRoomState(ev.room);
+      break;
+    case 'start':
+      onGameStart(ev.start);
+      break;
+    case 'state':
+      onGameState(ev.state);
+      break;
+    case 'result':
+      onGameResult(ev.result);
+      break;
+    case 'voice':
+      onVoiceEvent(ev.voice);
+      break;
+    case 'location_conflict':
+      onLocationConflict(ev.locationConflict);
+      break;
+    case 'snapshot':
+      onRoomSnapshot(ev.snapshot);
+      break;
+    case 'closed':
+      onRoomClosed(ev.closed);
+      break;
+    default:
+      break;
+  }
+}
+
+function onRoomClosed(closed) {
+  const finished = !!(closed && closed.reason === 'finished');
+  toast(finished ? '本场已结束，已返回大厅' : '房间已解散，已返回大厅', true);
+  clearRoomState();
+  showView('lobby');
+  renderRecentRoom();
 }
 
 /* ============================== 事件 ============================== */
@@ -985,12 +1528,14 @@ function onRoomState(room) {
   // 确认已被服务端接受后清空本地标记，下一次（如新玩家进房）需要重新确认时可正常弹窗。
   const selfNow = selfRoomPlayer();
   if (selfNow && selfNow.locationConfirmed) S.locationConfirmSent = false;
+  if (room.roomId) {
+    S.roomId = room.roomId;
+    setStored('roomId', room.roomId);
+  }
   if (room.competitionId) S.competitionId = room.competitionId;
   showView('room');
   if (room.status === 'dissolved') {
-    toast('房间已解散', true);
-    log('房间已解散');
-    closeSocket();
+    log('房间已结束');
     setTimeout(() => {
       clearRoomState();
       showView('lobby');
@@ -1152,6 +1697,7 @@ function confirmLocation() {
   if (!selfNeedsLocationConfirm()) return;
   if (!sendOp(OP_LOCATION_CONFIRM, {})) return;
   S.locationConfirmSent = true;
+  S.locationConfirmSentAt = Date.now();
   const modal = $('#modal-root .modal');
   if (modal) {
     modal.innerHTML = '<h2>已提交确认</h2><div class="modal-sub">等待其他玩家确认后自动开局。</div>';
@@ -1160,6 +1706,7 @@ function confirmLocation() {
 }
 
 function renderRoom() {
+  clearPendingButtons();
   if (!S.room) return;
   $('#room-code').textContent = S.room.roomId || S.roomId || '------';
   const statusNode = $('#room-status');
@@ -1191,7 +1738,14 @@ function renderRoom() {
 function renderPlayersPanel() {
   const box = $('#players-panel');
   const players = [...(S.room?.players || [])].sort((a, b) => Number(a.seat) - Number(b.seat));
-  if (!players.length) { box.innerHTML = '<div class="muted">暂无玩家</div>'; return; }
+  if (!players.length) {
+    // 房间壳先于权威数据渲染，这里用骨架占位，避免"暂无玩家"造成可点但无效的错觉。
+    const slots = Number(S.room?.maxPlayers || 3);
+    box.innerHTML = Array.from({ length: slots }, (_, i) =>
+      `<div class="player-row skeleton"><div class="player-seat">${i + 1}</div><div class="player-main"><div class="player-name muted">加载中…</div></div></div>`
+    ).join('');
+    return;
+  }
   const conflictIDs = new Set();
   for (const pair of S.room?.locationConflicts || []) {
     if (pair.userIdA) conflictIDs.add(pair.userIdA);
@@ -1273,12 +1827,13 @@ function cardEl(card, options = {}) {
   if (options.static) cls.push('card-static');
   if (selected) cls.push('selected');
   if (options.recommended) cls.push('recommended');
+  if (options.quadPending) cls.push('long-pending');
   const data = options.static ? '' : `data-card="${key}" data-suit="${suit}" data-rank="${Number(card.rank)}"`;
   const badge = options.recommended ? '<span class="rec-badge">荐</span>' : '';
-  // 牌河角标：翻=系统自动过的翻牌，打=玩家主动打出的牌。
+  // 牌河角标：翻=系统自动过的翻牌，打=玩家主动打出的牌；拢=开局待示众的起手垅。
   const corner = options.corner
     ? `<span class="card-corner ${options.cornerClass || ''}">${esc(options.corner)}</span>`
-    : '';
+    : (options.quadPending ? '<span class="card-corner long">拢</span>' : '');
   // 牌面直接用数字本身区分大小写：小写 一~十，大写 壹~拾。
   const rankText = (suit === 2 ? RANKS_UPPER : RANKS)[Number(card.rank)] || card.rank;
   return `<div class="${cls.join(' ')}" ${data}>${badge}${corner}<span class="card-rank">${rankText}</span></div>`;
@@ -1367,15 +1922,17 @@ function renderTable() {
   // 翻牌不再需要手动打出，轮到自己时直接选择手牌。
   const canDiscardHand = myTurn;
   const declareHint = g.phase === 'declaring'
-    ? (selfPlayer?.declareResponded ? '已表态，等待其他玩家…'
-      : (g.selfCanDeclareBao ? '已下叫，可选择爆牌（叫牌）' : '本局不满足爆牌条件'))
+    ? ((g.selfQuadCards || []).length
+      ? `有 ${(g.selfQuadCards || []).length} 组垅待示众（庄家首牌前必须亮出）`
+      : (selfPlayer?.declareResponded ? '已表态，等待其他玩家…'
+        : (g.selfCanDeclareBao ? '已下叫，可选择爆牌（叫牌）' : '本局不满足爆牌条件')))
     : '';
   $('#self-head').innerHTML = `
     <div>
       <span class="self-name">${esc(playerName(selfSeat))}</span>
       ${selfPlayer?.isDealer ? '<span class="tag dealer">庄</span>' : ''}
       ${selfPlayer?.bao ? '<span class="tag warn">爆牌</span>' : ''}
-      ${g.phase === 'declaring' && selfPlayer?.declareResponded ? '<span class="tag">已表态</span>' : ''}
+      ${g.phase === 'declaring' && selfPlayer?.declareResponded && !(g.selfQuadCards || []).length ? '<span class="tag">已表态</span>' : ''}
       ${selfPlayer?.out ? '<span class="tag out">已胡退出</span>' : ''}
       <span class="hand-count">手牌 ${(g.selfHand || []).length} 张 · 翻牌 ${exposedDraws.length} 张 · 累计 ${fmtDelta(totalDelta(selfSeat))}</span>
     </div>
@@ -1385,11 +1942,13 @@ function renderTable() {
   $('#self-river').innerHTML = riverEls(selfPlayer, '牌河');
 
   const hand = sortCards(g.selfHand || []);
+  const quadPending = new Set((g.selfQuadCards || []).map(cardKey));
   $('#self-hand').innerHTML = hand.length
     ? handColumnsHTML(hand, (c) => cardEl(c, {
       static: !canDiscardHand,
       noSelect: !canDiscardHand,
       recommended: !!recDiscard && cardKey(c) === cardKey(recDiscard),
+      quadPending: quadPending.has(cardKey(c)),
     }))
     : '<span class="muted">无手牌</span>';
   const bindSelectable = (selector) => {
@@ -1485,8 +2044,16 @@ function renderActions() {
     }
   } else if (g.phase === 'declaring') {
     const selfPlayer = mergedPlayers(g).find((p) => Number(p.seat) === selfSeat);
+    const quads = g.selfQuadCards || [];
+    // 庄家首牌前所有起手垅必须示众；即使已放弃爆牌，仍可继续亮垅。
+    quads.forEach((card) => {
+      const recommended = isRec('declare_quad') && rec?.card && cardKey(rec.card) === cardKey(card);
+      buttons.push(`<button class="btn small${recommended ? ' recommended' : ''}" data-action="quad" data-suit="${Number(card.suit)}" data-rank="${Number(card.rank)}">拢 ${cardText(card)}${recommended ? '<span class="rec-badge">推荐</span>' : ''}</button>`);
+    });
+    if (g.selfCanSpecialWin) buttons.push(actionButton('起手胡', 'selfwin', 'primary', isRec('self_draw_win')));
     if (selfPlayer?.declareResponded) {
-      buttons.push('<span class="muted">已表态，等待其他玩家…</span>');
+      if (quads.length) buttons.push(`<span class="turn-hint">还有 ${quads.length} 组垅待示众</span>`);
+      else buttons.push('<span class="muted">已表态，等待其他玩家…</span>');
     } else {
       if (g.selfCanDeclareBao) buttons.push(actionButton('爆牌（叫牌）', 'declarebao', 'primary', isRec('declare_bao')));
       buttons.push(actionButton('不爆', 'pass', '', isRec('pass')));
@@ -1553,6 +2120,14 @@ function renderReadyBar() {
     `<span class="ready-chip ${p.ready ? 'ready' : ''}">${esc(p.nickname || p.username || '玩家')}${p.ready ? ' ✓' : ''}</span>`
   ).join('');
   const btn = $('#btn-ready');
+  // 房间壳阶段玩家列表为空，此时禁用准备按钮，等待权威 RoomState 到达。
+  if (!players.length) {
+    btn.disabled = true;
+    btn.textContent = '加载中…';
+    btn.classList.remove('primary', 'ghost');
+    return;
+  }
+  btn.disabled = false;
   btn.textContent = self?.ready ? '取消准备' : '准备';
   btn.classList.toggle('primary', !self?.ready);
   btn.classList.toggle('ghost', !!self?.ready);
@@ -1606,6 +2181,14 @@ function haversineMeters(a, b) {
 function syncLocationConfirmUI() {
   renderLocationWarning();
   const need = selfNeedsLocationConfirm();
+  // 提交后迟迟未收到服务端确认（如丢帧或断线），8 秒后放开通知重试，避免弹窗永久锁死。
+  if (S.locationConfirmSent && Date.now() - (S.locationConfirmSentAt || 0) > 8000) {
+    S.locationConfirmSent = false;
+    S.locationConfirmSentAt = 0;
+    S.locationModalOpen = false;
+    closeModal();
+    toast('位置确认未生效，请重试', true);
+  }
   if (need && !S.locationModalOpen) {
     const self = selfRoomPlayer();
     const locations = new Map((S.room?.conflictLocations || []).map((l) => [l.userId, l]));
@@ -1662,7 +2245,7 @@ function centerMetaHtml(now) {
   const g = S.game;
   if (!g) return '';
   const turn = g.phase === 'declaring'
-    ? '爆牌声明中'
+    ? '开局声明中'
     : (g.phase === 'playing' || g.phase === 'claiming'
       ? `当前：${esc(playerName(g.currentSeat))}` : '本局结束');
   const discardSeat = g.lastDiscardSeat != null && (g.lastDiscard || []).length
@@ -1677,7 +2260,7 @@ function deadlineSpan(now) {
     const expire = Number(g.declareDeadlineMs || 0);
     if (!expire) return '';
     if (expire > now) {
-      return `<span class="countdown">声明倒计时 ${fmtCountdown(expire - now)} · 超时视为不爆</span>`;
+      return `<span class="countdown">开局声明倒计时 ${fmtCountdown(expire - now)} · 超时自动放弃并示众垅</span>`;
     }
     return '<span class="countdown">等待超时自动处理…</span>';
   }
@@ -1716,7 +2299,9 @@ function discardSelected() {
 function toggleReady() {
   const self = selfRoomPlayer();
   if (!self) return;
+  if ($('#btn-ready') && $('#btn-ready').disabled) return;
   setStored('autoReadyKey', null);
+  markPending('#btn-ready', 6000);
   sendOp(OP_READY, { ready: !self.ready });
 }
 
@@ -1895,16 +2480,24 @@ function autoAct() {
     : '-';
   const selfPlayer = mergedPlayers(g).find((p) => Number(p.seat) === Number(g.selfSeat));
   const exposedDraws = selfPlayer?.exposedDraws || [];
-  const key = `${g.phase}:${g.currentSeat}:${g.resultSeq || 0}:${(g.selfHand || []).length}:${exposedDraws.length}:${g.drawAckRequired ? 1 : 0}:${g.selfCanSpecialWin ? 1 : 0}:${g.selfCanDeclareBao ? 1 : 0}:${selfPlayer?.declareResponded ? 1 : 0}:${(g.lastDiscard || []).map(cardKey).join(',')}:${optsSig}:${recSig}`;
+  const key = `${g.phase}:${g.currentSeat}:${g.resultSeq || 0}:${(g.selfHand || []).length}:${exposedDraws.length}:${g.drawAckRequired ? 1 : 0}:${g.selfCanSpecialWin ? 1 : 0}:${g.selfCanDeclareBao ? 1 : 0}:${selfPlayer?.declareResponded ? 1 : 0}:${(g.selfQuadCards || []).map(cardKey).join(',')}:${(g.lastDiscard || []).map(cardKey).join(',')}:${optsSig}:${recSig}`;
   if (S.autoKey === key) return;
   const hadKey = !!S.autoKey;
   S.autoKey = key;
   if (hadKey) S.autoLoop = 0;
 
   if (g.phase === 'declaring') {
-    if (selfPlayer?.declareResponded) return;
+    const pendingQuads = (g.selfQuadCards || []).length;
+    if (!pendingQuads && selfPlayer?.declareResponded) return;
     setTimeout(() => {
       if (!S.auto || S.autoKey !== key) return;
+      // 先示众全部起手垅，再考虑起手胡/爆牌/放弃。
+      const quads = S.game?.selfQuadCards || [];
+      if (quads.length) {
+        const card = quads[0];
+        return sendOp(OP_QUAD, { card: { suit: Number(card.suit), rank: Number(card.rank) } });
+      }
+      if (S.game?.selfCanSpecialWin) return sendOp(OP_SELF_WIN);
       if (sendRecommendedAction()) return;
       if (S.game?.selfCanDeclareBao) return sendOp(OP_DECLARE_BAO);
       return sendOp(OP_PASS);
@@ -2156,9 +2749,19 @@ async function refreshShopBalance() {
 }
 
 let shopTab = 'recharge';
+let shopData = { wallet: {}, ledger: [], recharge: [], items: [], inventory: [] };
+let shopOrders = { items: [], cursor: '', loading: false, error: '' };
+
+const RECHARGE_STATUS_LABEL = {
+  created: '待支付', paid: '已支付', closed: '已关闭', failed: '支付失败', refunded: '已退款',
+};
+const LEDGER_REASON_LABEL = {
+  recharge: '充值', purchase: '购买道具', refund: '退款', admin: '后台调整',
+};
 
 async function showShopModal(tab) {
   if (tab) shopTab = tab;
+  shopOrders = { items: [], cursor: '', loading: false, error: '' };
   openModal(`<div class="modal-mask"><div class="modal wide">
     <h2>商城</h2>
     <div class="modal-sub">充值钻石，或使用钻石购买道具</div>
@@ -2172,21 +2775,108 @@ async function showShopModal(tab) {
       rpc('shop_products_list', 'ListShopProductsRequest', 'ListShopProductsResponse', { kind: 'item' }),
       rpc('shop_items_list', 'ListInventoryRequest', 'ListInventoryResponse', {}),
     ]);
-    renderShop(
-      walletRes.wallet || {},
-      rechargeRes.products || [],
-      itemRes.products || [],
-      inventoryRes.items || [],
-    );
+    shopData = {
+      wallet: walletRes.wallet || {},
+      ledger: walletRes.recentLedger || [],
+      recharge: rechargeRes.products || [],
+      items: itemRes.products || [],
+      inventory: inventoryRes.items || [],
+    };
+    renderShop();
+    if (shopTab === 'orders') loadShopOrders(false);
   } catch (err) {
     const body = $('#shop-body');
     if (body) body.textContent = err.message || '加载失败';
   }
 }
 
-function renderShop(wallet, rechargeProducts, itemProducts, inventory) {
+function orderStatusClass(status) {
+  if (status === 'paid') return 'paid';
+  if (status === 'created') return 'pending';
+  if (status === 'failed' || status === 'closed') return 'bad';
+  return '';
+}
+
+function renderShopOrders() {
+  const box = $('#shop-orders');
+  if (!box) return;
+  const state = shopOrders;
+  const orders = state.items.map((o) => {
+    const total = Number(o.diamonds || 0) + Number(o.bonusDiamonds || 0);
+    const bonus = Number(o.bonusDiamonds || 0);
+    const paidAt = Number(o.paidAt || 0);
+    return `<div class="order-row">
+      <div class="order-head">
+        <span class="order-name">${esc(o.productName || o.productId)}</span>
+        <span class="order-status ${orderStatusClass(o.status)}">${esc(RECHARGE_STATUS_LABEL[o.status] || o.status)}</span>
+      </div>
+      <div class="order-sub">
+        <span>订单 ${esc(o.orderId)}</span>
+        <span>¥${(Number(o.amountFen || 0) / 100).toFixed(2)}</span>
+        <span class="pos">+${total} 钻石${bonus > 0 ? `（含赠送 ${bonus}）` : ''}</span>
+      </div>
+      <div class="order-sub">
+        <span>创建 ${fmtTime(o.createdAt)}</span>
+        ${paidAt > 0 ? `<span>支付 ${fmtTime(paidAt)}</span>` : ''}
+      </div>
+    </div>`;
+  }).join('');
+
+  const ledgerRows = (shopData.ledger || []).map((e) => `<div class="ledger-row">
+      <span class="ledger-reason">${esc(LEDGER_REASON_LABEL[e.reason] || e.reason)}</span>
+      <span class="ledger-ref">${esc(e.refId || '')}</span>
+      <b class="${deltaClass(e.delta)}">${fmtDelta(e.delta)}</b>
+      <span class="muted">余额 ${Number(e.balanceAfter || 0)} · ${fmtTime(e.createdAt)}</span>
+    </div>`).join('');
+
+  let ordersHtml = '';
+  if (orders) ordersHtml = orders;
+  else if (state.loading) ordersHtml = '<div class="muted">加载中…</div>';
+  else if (state.error) ordersHtml = '<div class="muted">加载失败</div>';
+  else ordersHtml = '<p class="muted">暂无充值记录，充值成功后会显示在这里。</p>';
+
+  box.innerHTML = `
+    <h3 class="shop-section-title" style="margin-top:0">充值记录</h3>
+    <div class="order-list">${ordersHtml}</div>
+    ${state.error ? `<div class="history-error">${esc(state.error)}${state.items.length ? '' : '<button class="btn ghost small" data-orders-retry>重试</button>'}</div>` : ''}
+    <div class="inline-actions">
+      ${state.cursor ? `<button class="btn" data-orders-more ${state.loading ? 'disabled' : ''}>${state.loading ? '加载中…' : '加载更多'}</button>` : ''}
+    </div>
+    <h3 class="shop-section-title">钻石流水</h3>
+    <div class="ledger-list">${ledgerRows || '<p class="muted">暂无流水</p>'}</div>`;
+
+  const more = box.querySelector('[data-orders-more]');
+  if (more) more.addEventListener('click', () => loadShopOrders(true));
+  const retry = box.querySelector('[data-orders-retry]');
+  if (retry) retry.addEventListener('click', () => loadShopOrders(false));
+}
+
+async function loadShopOrders(append) {
+  if (shopOrders.loading) return;
+  if (append && !shopOrders.cursor) return;
+  shopOrders.loading = true;
+  shopOrders.error = '';
+  renderShopOrders();
+  try {
+    const res = await rpc('shop_recharge_list', 'ListRechargeOrdersRequest', 'ListRechargeOrdersResponse', {
+      limit: 10,
+      cursor: append ? shopOrders.cursor : '',
+    });
+    const orders = res.orders || [];
+    shopOrders.items = append ? shopOrders.items.concat(orders) : orders;
+    shopOrders.cursor = res.nextCursor || '';
+  } catch (err) {
+    shopOrders.error = err.message || '充值记录加载失败';
+  } finally {
+    shopOrders.loading = false;
+    renderShopOrders();
+  }
+}
+
+function renderShop() {
   const body = $('#shop-body');
   if (!body) return;
+  const { wallet, recharge: rechargeProducts, items: itemProducts, inventory } = shopData;
   const balance = Number(wallet.diamonds || 0);
   const owned = new Map(inventory.map((item) => [item.productId, Number(item.quantity || 0)]));
 
@@ -2224,12 +2914,17 @@ function renderShop(wallet, rechargeProducts, itemProducts, inventory) {
       <b>×${Number(item.quantity || 0)}</b>
     </div>`).join('');
 
-  const panel = shopTab === 'recharge'
-    ? `<div class="shop-grid">${rechargeCards || '<p class="muted">暂无充值档位</p>'}</div>
-       <p class="hint">网页端仅用于本地联调；正式充值请在微信小程序内完成。</p>`
-    : `<div class="shop-grid">${itemCards || '<p class="muted">暂无道具商品</p>'}</div>
+  let panel = '';
+  if (shopTab === 'recharge') {
+    panel = `<div class="shop-grid">${rechargeCards || '<p class="muted">暂无充值档位</p>'}</div>
+       <p class="hint">网页端仅用于本地联调；正式充值请在微信小程序内完成。</p>`;
+  } else if (shopTab === 'item') {
+    panel = `<div class="shop-grid">${itemCards || '<p class="muted">暂无道具商品</p>'}</div>
        <h3 class="shop-section-title">我的道具</h3>
        <div class="shop-inventory">${inventoryRows || '<p class="muted">暂无道具，购买后会出现在这里。</p>'}</div>`;
+  } else {
+    panel = '<div id="shop-orders"><div class="muted">加载中…</div></div>';
+  }
 
   body.innerHTML = `
     <div class="shop-wallet">
@@ -2239,13 +2934,15 @@ function renderShop(wallet, rechargeProducts, itemProducts, inventory) {
     <div class="shop-tabs">
       <button class="shop-tab ${shopTab === 'recharge' ? 'active' : ''}" data-tab="recharge">充值钻石</button>
       <button class="shop-tab ${shopTab === 'item' ? 'active' : ''}" data-tab="item">道具商店</button>
+      <button class="shop-tab ${shopTab === 'orders' ? 'active' : ''}" data-tab="orders">充值记录</button>
     </div>
     ${panel}`;
 
   $$('#modal-root [data-tab]').forEach((node) => {
     node.addEventListener('click', () => {
       shopTab = node.dataset.tab;
-      renderShop(wallet, rechargeProducts, itemProducts, inventory);
+      renderShop();
+      if (shopTab === 'orders') loadShopOrders(false);
     });
   });
   $$('#modal-root [data-buy]').forEach((node) => {
@@ -2254,6 +2951,7 @@ function renderShop(wallet, rechargeProducts, itemProducts, inventory) {
   $$('#modal-root [data-item]').forEach((node) => {
     node.addEventListener('click', () => buyItem(node.dataset.item, node.dataset.name, Number(node.dataset.price)));
   });
+  if (shopTab === 'orders') renderShopOrders();
 }
 
 function buyItem(productId, name, price) {
@@ -2274,7 +2972,11 @@ function buyItem(productId, name, price) {
 async function buyRecharge(productId, button) {
   setLoading(button, true, '下单中…');
   try {
-    const res = await rpc('shop_recharge_create', 'CreateRechargeOrderRequest', 'CreateRechargeOrderResponse', { productId });
+    const res = await rpc('shop_recharge_create', 'CreateRechargeOrderRequest', 'CreateRechargeOrderResponse', {
+      productId,
+      // 客户端幂等键：网络重试不会重复入账。
+      clientOrderId: crypto.randomUUID ? crypto.randomUUID() : 'rc' + Date.now() + Math.random().toString(36).slice(2),
+    });
     if (res.mock || res.status === 'paid') {
       toast(`充值成功，到账 ${Number(res.diamonds || 0) + Number(res.bonusDiamonds || 0)} 钻石`);
       await refreshShopBalance();
@@ -2323,15 +3025,34 @@ async function pollRecharge(orderId) {
 
 /* ============================== 历史 ============================== */
 
+function emptyHistoryState() {
+  return {
+    cursor: '', items: [], loading: false, error: '',
+    filters: { start: '', end: '', competitionId: '' },
+  };
+}
+
 async function showHistoryModal() {
-  S.history = { cursor: '', items: [], loading: false };
+  S.history = emptyHistoryState();
+  openHistoryModal();
+  await loadHistoryPage(false);
+}
+
+// 详情返回列表时复用此函数，保留筛选条件与已加载分页，不重新请求。
+function openHistoryModal() {
+  const filters = S.history.filters;
   openModal(`<div class="modal-mask"><div class="modal wide">
     <h2>牌局历史</h2>
     <div class="modal-sub">仅显示你参与过的局，点击查看完整行牌记录；仅可查询最近 30 天</div>
     <div class="filter-row">
-      <label class="field">开始日期<input type="date" id="history-start"></label>
-      <label class="field">结束日期<input type="date" id="history-end"></label>
+      <label class="field">开始日期<input type="date" id="history-start" value="${esc(filters.start)}"></label>
+      <label class="field">结束日期<input type="date" id="history-end" value="${esc(filters.end)}"></label>
       <label class="field">所属比赛<select id="history-competition"><option value="">全部比赛</option></select></label>
+    </div>
+    <div class="range-row">
+      <button class="btn ghost small" data-range="7">近 7 天</button>
+      <button class="btn ghost small" data-range="30">近 30 天</button>
+      <button class="btn ghost small" data-range="0">清空日期</button>
     </div>
     <div id="history-list"><div class="muted">加载中…</div></div>
     <div class="modal-actions">
@@ -2340,78 +3061,136 @@ async function showHistoryModal() {
     </div>
   </div></div>`);
   fillCompetitionSelect($('#history-competition'), '全部比赛');
+  const compSelect = $('#history-competition');
+  if (compSelect) compSelect.value = filters.competitionId;
+
   const resetAndLoad = () => {
-    S.history = { cursor: '', items: [], loading: false };
+    readHistoryFilters();
+    S.history.cursor = '';
+    S.history.items = [];
+    S.history.error = '';
     loadHistoryPage(false);
   };
   ['#history-start', '#history-end', '#history-competition'].forEach((sel) => {
     const node = $(sel);
     if (node) node.addEventListener('change', resetAndLoad);
   });
+  $$('#modal-root [data-range]').forEach((node) => {
+    node.addEventListener('click', () => {
+      const days = Number(node.dataset.range);
+      if (days > 0) {
+        const range = defaultDateRange(days);
+        $('#history-start').value = range.start;
+        $('#history-end').value = range.end;
+      } else {
+        $('#history-start').value = '';
+        $('#history-end').value = '';
+      }
+      resetAndLoad();
+    });
+  });
   $('#history-more').addEventListener('click', () => loadHistoryPage(true));
-  await loadHistoryPage(false);
+  renderHistoryList();
+}
+
+function readHistoryFilters() {
+  S.history.filters = {
+    start: $('#history-start')?.value || '',
+    end: $('#history-end')?.value || '',
+    competitionId: $('#history-competition')?.value || '',
+  };
 }
 
 async function loadHistoryPage(append) {
   if (S.history.loading) return;
-  const startMs = dateInputToMs($('#history-start')?.value, false);
-  const endMs = dateInputToMs($('#history-end')?.value, true);
+  const filters = S.history.filters;
+  const startMs = dateInputToMs(filters.start, false);
+  const endMs = dateInputToMs(filters.end, true);
   if (startMs && endMs && startMs >= endMs) {
     toast('开始时间需早于结束时间', true);
     return;
   }
   S.history.loading = true;
-  const moreBtn = $('#history-more');
-  if (moreBtn) moreBtn.disabled = true;
+  S.history.error = '';
+  renderHistoryList();
   try {
     const res = await rpc('game_history_list', 'GameHistoryListRequest', 'GameHistoryListResponse', {
       limit: 20,
-      cursor: S.history.cursor || '',
+      cursor: append ? S.history.cursor : '',
       startMs,
       endMs,
-      competitionId: $('#history-competition')?.value || '',
+      competitionId: filters.competitionId,
     });
-    if (append) S.history.items.push(...(res.rounds || []));
-    else S.history.items = res.rounds || [];
+    const rounds = res.rounds || [];
+    S.history.items = append ? S.history.items.concat(rounds) : rounds;
     S.history.cursor = res.nextCursor || '';
-    renderHistoryList();
   } catch (err) {
-    toast(err.message, true);
+    S.history.error = err.message || '加载失败';
   } finally {
     S.history.loading = false;
-    if (moreBtn) moreBtn.disabled = !S.history.cursor;
+    renderHistoryList();
   }
 }
 
 function renderHistoryList() {
   const box = $('#history-list');
   if (!box) return;
-  if (!S.history.items.length) { box.innerHTML = '<div class="muted">暂无历史</div>'; return; }
-  box.innerHTML = S.history.items.map((r) => {
-    const comp = r.competitionId ? ` · 比赛 ${esc(r.competitionId)}` : '';
-    return `<div class="history-item" data-round-id="${esc(r.roundId)}">
-    <div class="history-head">
-      <span>房间 ${esc(r.roomId)} · 第 ${r.round}/${r.rounds} 局 ${r.finalRound ? '· 本场结束' : ''}${comp}</span>
-      <span class="${deltaClass(r.myDelta)}">${fmtDelta(r.myDelta)}</span>
-    </div>
-    <div class="history-sub">
-      <span>${r.reason === 'draw' ? '黄庄' : (r.reason === 'aborted' ? '未完成' : '胡牌')}</span>
-      <span>累计 ${fmtDelta(r.myMatchTotal)}</span>
-      <span>${fmtTime(r.finishedAt)}</span>
-    </div>
-  </div>`;
-  }).join('');
+  const state = S.history;
+  let html = '';
+  if (state.items.length) {
+    const total = state.items.reduce((sum, r) => sum + Number(r.myDelta || 0), 0);
+    html += `<div class="history-summary">已加载 <b>${state.items.length}</b> 局 · 合计 <b class="${deltaClass(total)}">${fmtDelta(total)}</b></div>`;
+    html += state.items.map((r) => {
+      const comp = r.competitionId ? ` · 比赛 ${esc(r.competitionId)}` : '';
+      const reason = r.reason === 'draw' ? '黄庄' : (r.reason === 'aborted' ? '未完成' : '胡牌');
+      return `<div class="history-item" data-round-id="${esc(r.roundId)}">
+      <div class="history-head">
+        <span>房间 ${esc(r.roomId)} · 第 ${r.round}/${r.rounds} 局 ${r.finalRound ? '· 本场结束' : ''}${comp}</span>
+        <span class="${deltaClass(r.myDelta)}">${fmtDelta(r.myDelta)}</span>
+      </div>
+      <div class="history-sub">
+        <span>座位 ${Number(r.mySeat) + 1}</span>
+        <span>${reason}</span>
+        <span>累计 ${fmtDelta(r.myMatchTotal)}</span>
+        <span>${fmtTime(r.finishedAt)}</span>
+      </div>
+    </div>`;
+    }).join('');
+    if (state.error) html += `<div class="history-error">${esc(state.error)}</div>`;
+    else if (state.loading) html += '<div class="muted" style="margin-top:8px">加载中…</div>';
+  } else if (state.loading) {
+    html = '<div class="muted">加载中…</div>';
+  } else if (state.error) {
+    html = `<div class="history-error">${esc(state.error)}<button class="btn ghost small" id="history-retry">重试</button></div>`;
+  } else {
+    html = '<div class="muted">该条件下暂无牌局记录</div>';
+  }
+  box.innerHTML = html;
   box.querySelectorAll('[data-round-id]').forEach((node) => {
     node.addEventListener('click', () => showHistoryDetail(node.dataset.roundId));
   });
+  const retry = $('#history-retry');
+  if (retry) {
+    retry.addEventListener('click', () => {
+      S.history.cursor = '';
+      S.history.items = [];
+      loadHistoryPage(false);
+    });
+  }
+  const more = $('#history-more');
+  if (more) {
+    more.disabled = state.loading || !state.cursor;
+    more.textContent = state.loading ? '加载中…' : '加载更多';
+  }
 }
 
 async function showHistoryDetail(roundId) {
-  const box = $('#history-list');
-  if (box) box.innerHTML = '<div class="muted">加载详情…</div>';
   try {
     const res = await rpc('game_history_get', 'GameHistoryGetRequest', 'GameHistoryGetResponse', { roundId });
     const s = res.summary || {};
+    // 历史详情用本局玩家快照映射座位昵称；不能依赖当前房间（大厅进入时房内无数据）。
+    const nameBySeat = new Map((res.players || []).map((p) => [Number(p.seat), p.nickname || `玩家${Number(p.seat) + 1}`]));
+    const historyPlayerName = (seat) => nameBySeat.get(Number(seat)) || `玩家${Number(seat) + 1}`;
     const players = (res.players || []).map((p) => `<tr>
       <td>${Number(p.seat) + 1}</td><td>${esc(p.nickname || '玩家')}</td>
       <td class="${deltaClass(p.delta)}">${fmtDelta(p.delta)}</td>
@@ -2421,16 +3200,19 @@ async function showHistoryDetail(roundId) {
       return `<div class="action-line">
       <span class="action-seq">${a.seq}</span>
       <span class="action-type">${isCompare ? '比' : (ACTION_LABEL[a.type] || a.type)}</span>
-      <span>${a.seat != null ? esc(playerName(a.seat)) : ''}${a.sourceSeat != null && Number(a.sourceSeat) >= 0 ? ' ← ' + esc(playerName(a.sourceSeat)) : ''}</span>
+      <span>${a.seat != null ? esc(historyPlayerName(a.seat)) : ''}${a.sourceSeat != null && Number(a.sourceSeat) >= 0 ? ' ← ' + esc(historyPlayerName(a.sourceSeat)) : ''}</span>
       ${(a.cards || []).map((c) => cardEl(c, { static: true })).join('')}
       ${a.detail && !isCompare ? `<span class="muted">${esc(a.detail)}</span>` : ''}
     </div>`;
     }).join('');
     const compText = s.competitionId ? ` · 比赛 ${esc(s.competitionId)}` : '';
+    const resultText = s.reason === 'draw' ? '黄庄'
+      : (s.reason === 'aborted' ? '未完成' : `胡牌 · ${esc(historyPlayerName(s.winnerSeat))}`);
     const html = `<div class="modal-mask"><div class="modal wide">
       <h2>牌局详情</h2>
-      <div class="modal-sub">房间 ${esc(s.roomId || '')} · 第 ${s.round ?? 0}/${s.rounds ?? 0} 局 · ${s.reason === 'draw' ? '黄庄' : (s.reason === 'aborted' ? '未完成' : '胡牌')} · ${fmtTime(s.finishedAt)}${compText}</div>
+      <div class="modal-sub">房间 ${esc(s.roomId || '')} · 第 ${s.round ?? 0}/${s.rounds ?? 0} 局 · ${fmtTime(s.finishedAt)}${compText}</div>
       <div class="result-score">
+        <span class="score-pill">结果 <b>${resultText}</b></span>
         <span class="score-pill">庄家 <b>${Number(res.dealerSeat) + 1}</b> 号位</span>
         <span class="score-pill">胡数 <b>${res.huShu ?? 0}</b></span>
         ${res.special ? `<span class="score-pill">特殊 <b>${esc(res.special)}</b></span>` : ''}
@@ -2448,10 +3230,11 @@ async function showHistoryDetail(roundId) {
       </div>
     </div></div>`;
     openModal(html);
-    $('#modal-root [data-back]').addEventListener('click', () => showHistoryModal());
+    $('#modal-root [data-back]').addEventListener('click', () => {
+      openHistoryModal();
+    });
   } catch (err) {
     toast(err.message, true);
-    if (box) box.innerHTML = '<div class="muted">加载失败</div>';
   }
 }
 
@@ -2469,6 +3252,22 @@ function setLoading(button, loading, text) {
   }
 }
 
+// markPending 禁用提交类按钮防止连点；结果渲染（renderRoom / enterLobby）会立即恢复，
+// 兜底超时保证异常路径下按钮不会永久锁死。
+function markPending(sel, ms = 10000) {
+  const btn = $(sel);
+  if (!btn) return;
+  btn.disabled = true;
+  setTimeout(() => { btn.disabled = false; }, ms);
+}
+
+function clearPendingButtons() {
+  ['#btn-create', '#btn-join', '#btn-ready'].forEach((sel) => {
+    const btn = $(sel);
+    if (btn) btn.disabled = false;
+  });
+}
+
 function bindEvents() {
   $('#btn-login').addEventListener('click', () => {
     $('#login-error').textContent = '';
@@ -2479,8 +3278,8 @@ function bindEvents() {
     setStored('deviceId', null);
     setStored('nickname', null);
     setStored('auto', null);
-    setStored('matchId', null);
     setStored('roomId', null);
+    setStored('resumeToken', null);
     $('#login-nickname').value = '玩家' + Math.floor(1000 + Math.random() * 9000);
     toast('已生成新的测试账号，点击进入游戏');
   });
@@ -2522,11 +3321,10 @@ async function init() {
   buildSpecialPlays();
 
   const savedServer = stored('server');
-  const savedKey = stored('key');
   const savedNick = stored('nickname');
   const savedDevice = stored('deviceId');
-  if (savedServer) $('#login-server').value = savedServer;
-  if (savedKey) $('#login-key').value = savedKey;
+  $('#login-server').value = savedServer || S.apiBase;
+  $('#login-ws-server').value = stored('wsBase') || S.wsBase;
   if (savedNick) $('#login-nickname').value = savedNick;
   if (!savedDevice) {
     $('#login-nickname').value = '玩家' + Math.floor(1000 + Math.random() * 9000);

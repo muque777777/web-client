@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>泸州大贰 · 网页客户端</title>
-  <link rel="stylesheet" href="style.css?v=6">
+  <link rel="stylesheet" href="style.css?v=7">
   <script src="protobuf.min.js"></script>
 </head>
 <body>
@@ -20,10 +20,10 @@
           </div>
         </div>
         <label class="field">服务器地址
-          <input id="login-server" value="http://127.0.0.1:7350" autocomplete="off">
+          <input id="login-server" value="http://127.0.0.1:18080" autocomplete="off">
         </label>
-        <label class="field">服务器 Key
-          <input id="login-key" value="defaultkey" autocomplete="off">
+        <label class="field">网关地址（WebSocket）
+          <input id="login-ws-server" value="ws://127.0.0.1:18081" autocomplete="off">
         </label>
         <label class="field">昵称
           <input id="login-nickname" maxlength="32" placeholder="输入昵称后进入游戏" autocomplete="off">
@@ -46,6 +46,7 @@
           <div>
             <div class="name" id="lobby-nickname">未登录</div>
             <div class="muted" id="lobby-userid"></div>
+            <div class="conn-status" id="conn-status" data-state="">实时连接：未登录</div>
           </div>
         </div>
         <div class="topbar-actions">
@@ -234,6 +235,6 @@
 
   <div id="modal-root"></div>
   <div id="toast-root"></div>
-  <script src="app.js?v=18"></script>
+  <script src="app.js?v=24"></script>
 </body>
 </html>
