@@ -135,7 +135,7 @@ let protoRoot = null;
 let voiceAudio = null;
 const T = {};
 // proto 与 app.js 共用版本号：改协议后同时递增，避免浏览器命中旧缓存。
-const PROTO_VER = '20';
+const PROTO_VER = '22';
 
 /* ============================== 工具 ============================== */
 
@@ -2591,6 +2591,26 @@ function closeModal() {
   if (S.auto) setTimeout(maybeAutoReady, 80);
 }
 
+// 结算页展示单个玩家的手牌、副露（吃/碰/坎/招/垅/比）与翻牌。
+function resultHandHTML(player) {
+  const seat = Number(player.seat);
+  const handHtml = (player.hand || []).length
+    ? handColumnsHTML(sortCards(player.hand), (c) => cardEl(c, { static: true, small: true }))
+    : '<span class="muted">无</span>';
+  const meldHtml = (player.melds || []).length
+    ? player.melds.map(meldEl).join('')
+    : '<span class="muted">无</span>';
+  const drawHtml = (player.exposedDraws || []).length
+    ? player.exposedDraws.map((c) => cardEl(c, { static: true, small: true })).join('')
+    : '<span class="muted">无</span>';
+  return `<div class="result-hand-block">
+    <div class="result-hand-head">座位 ${seat + 1} · ${esc(playerName(seat))}</div>
+    <div class="result-hand-line"><span class="line-label">手牌</span><div class="hand-cards">${handHtml}</div></div>
+    <div class="result-hand-line"><span class="line-label">副露</span><div class="melds">${meldHtml}</div></div>
+    <div class="result-hand-line"><span class="line-label">翻牌</span><div class="hand-cards">${drawHtml}</div></div>
+  </div>`;
+}
+
 function showResultModal(result) {
   const isDraw = result.reason === 'draw';
   // 本局是否已结束以结束态 GameState 为准：结算广播前服务端会先下发 phase=finished；
@@ -2616,19 +2636,19 @@ function showResultModal(result) {
 
   let hands = [];
   if (S.game?.phase === 'finished') {
-    // v3 起结算不再重复下发 hands，改由结束态 GameState 组装（手牌 + 翻牌）。
+    // 结束态 GameState 下发所有人的手牌（players[].hand）、副露与翻牌（table.seats[]）。
     hands = mergedPlayers(S.game).map((p) => ({
-      seat: p.seat,
-      userId: p.userId,
-      cards: [...(p.hand || []), ...(p.exposedDraws || [])],
+      seat: Number(p.seat),
+      hand: p.hand || [],
+      melds: p.melds || [],
+      exposedDraws: p.exposedDraws || [],
     }));
   }
   const handRows = hands.length
-    ? hands.map((h) => `<div class="hand-row">
-        <span class="hand-label">${esc(playerName(h.seat))}</span>
-        <div class="hand-cards">${(h.cards || []).length ? handColumnsHTML(sortCards(h.cards), (c) => cardEl(c, { static: true, small: true })) : '<span class="muted">无手牌</span>'}</div>
-      </div>`).join('')
-    : '<div class="muted">本局手牌未公示</div>';
+    ? hands.map(resultHandHTML).join('')
+    : `<div class="muted">${S.game?.phase === 'playing'
+      ? '血战进行中，手牌与本局副露将在本局全部结束后公示'
+      : '本局手牌未公示'}</div>`;
 
   const patterns = isDraw ? [] : patternLabels(result);
   const pills = [];
@@ -2657,8 +2677,8 @@ function showResultModal(result) {
       <thead><tr><th>座位</th><th>玩家</th><th>本局</th><th>场累计</th></tr></thead>
       <tbody>${playerRows}</tbody>
     </table>
-    <h3 style="margin:16px 0 4px">所有人手牌</h3>
-    <div class="hands-grid">${handRows}</div>
+    <h3 class="result-section-title">手牌与副露</h3>
+    <div class="hands-grid result-hands">${handRows}</div>
     <div class="modal-actions">
       <button class="btn" data-close>关闭</button>
       ${!roundEnd ? '<span class="muted">血战继续，等待其他玩家行牌</span>' :
