@@ -135,7 +135,7 @@ let protoRoot = null;
 let voiceAudio = null;
 const T = {};
 // proto 与 app.js 共用版本号：改协议后同时递增，避免浏览器命中旧缓存。
-const PROTO_VER = '24';
+const PROTO_VER = '25';
 
 /* ============================== 工具 ============================== */
 
@@ -1189,6 +1189,8 @@ async function openRoomSocket() {
     if (S.intentionalClose) return;
     // 4001：账号在别处建立了新连接，本端不再重连。
     if (event && event.code === 4001) { handleSessionReplaced(); return; }
+    // 4003：账号被封禁，服务端已踢下线，不再重连。
+    if (event && event.code === 4003) { handleAccountBanned(); return; }
     // 4000：服务端要求本端下线（如主动登出），不重连。
     if (event && event.code === 4000) { setConnStatus('实时连接：已断开', 'error'); return; }
     if (S.room && S.room.status === 'dissolved') return;
@@ -1212,8 +1214,17 @@ function handleSessionReplaced() {
   forceRelogin('账号已在其他端登录，请重新登录');
 }
 
-function closeSocket() {
+// handleAccountBanned 处理封禁踢下线：停止重连并回到登录页，重复登录会被服务端拒绝。
+function handleAccountBanned() {
   S.intentionalClose = true;
+  S.reconnectAttempts = 0;
+  if (S.reconnectTimer) { clearTimeout(S.reconnectTimer); S.reconnectTimer = null; }
+  S.pendingIntent = null;
+  setConnStatus('实时连接：账号已被封禁', 'error');
+  forceRelogin('账号已被封禁，请联系客服处理');
+}
+
+function closeSocket() {  S.intentionalClose = true;
   // 递增代次，取消尚未完成的换票/建连流程。
   S.socketGen += 1;
   S.socketPending = false;
