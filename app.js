@@ -135,7 +135,7 @@ let protoRoot = null;
 let voiceAudio = null;
 const T = {};
 // proto 与 app.js 共用版本号：改协议后同时递增，避免浏览器命中旧缓存。
-const PROTO_VER = '22';
+const PROTO_VER = '23';
 
 /* ============================== 工具 ============================== */
 
@@ -694,18 +694,87 @@ async function joinRoom() {
   beginIntent({ kind: 'join', roomId: code, ...geoCoords() }, { toast: `正在加入房间 ${code}…` });
 }
 
+function roomSummaryFromState() {
+  const room = S.room;
+  if (!room) return null;
+  const playing = room.status === 'playing';
+  return {
+    completedRounds: playing
+      ? Math.max(0, Number(room.currentRound || 0) - 1)
+      : Number(room.currentRound || 0),
+    totalRounds: Number(room.rounds || 0),
+    aborted: playing,
+    scores: (room.players || []).map((p) => ({
+      seat: p.seat,
+      userId: p.userId,
+      nickname: p.nickname || p.username,
+      delta: totalDelta(p.seat),
+    })),
+  };
+}
+
+function sessionSummaryHtml(summary) {
+  if (!summary) return '<div class="modal-sub">暂无战绩</div>';
+  const completed = Number(summary.completedRounds || 0);
+  const total = Number(summary.totalRounds || 0);
+  const roundText = summary.aborted
+    ? `已完成 ${completed}/${total} 局（当前局未结算）`
+    : `已完成 ${completed}/${total} 局`;
+  const rows = [...(summary.scores || [])]
+    .sort((a, b) => Number(a.seat) - Number(b.seat))
+    .map((s) => {
+      const delta = Number(s.delta || 0);
+      return `<div class="total-row"><span>${esc(s.nickname || s.userId || '玩家')}</span><b class="${deltaClass(delta)}">${fmtDelta(delta)}</b></div>`;
+    }).join('') || '<div class="muted">--</div>';
+  return `<div class="modal-sub">${esc(roundText)}</div><div class="total-deltas">${rows}</div>`;
+}
+
+function openSessionSummaryModal(summary, title, subtitle, okLabel, onOk) {
+  openModal(`<div class="modal-mask"><div class="modal">
+    <h2>${esc(title)}</h2>
+    <div class="modal-sub">${esc(subtitle || '')}</div>
+    ${sessionSummaryHtml(summary)}
+    <div class="modal-actions">
+      ${onOk ? '<button class="btn ghost" data-close>取消</button>' : ''}
+      <button class="btn primary" data-summary-ok>${esc(okLabel || '确定')}</button>
+    </div></div></div>`);
+  $('#modal-root [data-summary-ok]').addEventListener('click', () => {
+    closeModal();
+    if (onOk) onOk();
+  });
+}
+
+function openVoteDissolveConfirm() {
+  if (!S.room) return;
+  openSessionSummaryModal(roomSummaryFromState(), '发起解散投票？',
+    '本局进行中，需所有在线玩家同意后才会解散。', '发起投票', () => voteDissolve(true));
+}
+
+function voteDissolve(agree) {
+  if (!S.roomId) return;
+  sendRoomCmd('voteDissolve', 'VoteDissolveRequest', {
+    roomId: S.roomId,
+    agree: !!agree,
+  });
+}
+
 function dissolveRoom() {
   if (!S.roomId) return;
-  if (!confirm('确定解散当前房间吗？未打满的场将提前结束。')) return;
-  sendRoomCmd('dissolve', 'DissolveRoomRequest', { roomId: S.roomId });
+  if (S.room && S.room.status === 'playing') {
+    openVoteDissolveConfirm();
+    return;
+  }
+  openSessionSummaryModal(roomSummaryFromState(), '确认解散房间？',
+    '本场未打完的局将提前结束。', '确认解散',
+    () => sendRoomCmd('dissolve', 'DissolveRoomRequest', { roomId: S.roomId }));
 }
 
 function leaveRoom() {
-  if (S.room && S.room.status === 'playing'
-    && !confirm('本局正在进行，退出后座位会保留，可在大厅点「回到上次房间」继续。确定退出吗？')) {
+  if (S.room && S.room.status === 'playing') {
+    toast('行牌中不能退出房间，请发起解散投票', true);
     return;
   }
-  // 无论是否对局中，离开都必须通知服务端并清空恢复信息，否则后续 RoomState / Welcome 会把玩家拉回房间。
+  // 离开必须通知服务端并清空恢复信息，否则后续 RoomState / Welcome 会把玩家拉回房间。
   if (S.roomId) sendRoomCmd('leave', 'LeaveRoomRequest', { roomId: S.roomId });
   S.auto = false;
   clearRoomState();
@@ -1453,6 +1522,19 @@ function handleWireError(err) {
     renderRecentRoom();
     return;
   }
+  // 行牌中的退出/解散限制与投票冷却，给出可直接照做的提示。
+  if (code === 2008) {
+    toast('行牌中解散需要所有在线玩家同意，请先发起解散投票', true);
+    return;
+  }
+  if (code === 2009) {
+    toast('行牌中不能退出房间，请发起解散投票', true);
+    return;
+  }
+  if (code === 2010) {
+    toast('解散投票冷却中，请稍后再试', true);
+    return;
+  }
   const roomGone = [2001, 2002, 2003, 2005, 2006].includes(code);
   if (roomGone) {
     // 房间已不存在/已解散时避免把英文原文（room not found）直接弹给用户。
@@ -1507,17 +1589,51 @@ function handleRoomEvent(ev) {
     case 'closed':
       onRoomClosed(ev.closed);
       break;
+    case 'voteResult':
+      onVoteResult(ev.voteResult);
+      break;
     default:
       break;
   }
 }
 
+const ROOM_CLOSED_REASON = {
+  finished: '本场已结束',
+  dissolved: '房主解散了房间',
+  voted: '全员同意解散，房间已关闭',
+  owner_offline: '房主掉线超时，房间已解散',
+  timeout: '房间长时间无行动，已自动解散',
+};
+
 function onRoomClosed(closed) {
-  const finished = !!(closed && closed.reason === 'finished');
-  toast(finished ? '本场已结束，已返回大厅' : '房间已解散，已返回大厅', true);
+  const reason = closed?.reason || '';
+  const summary = closed?.summary || null;
+  const finished = reason === 'finished';
+  const subtitle = ROOM_CLOSED_REASON[reason] || '房间已关闭，已返回大厅';
+  const hasScores = !!(summary && (summary.scores || []).length);
   clearRoomState();
   showView('lobby');
   renderRecentRoom();
+  if (hasScores) {
+    openSessionSummaryModal(summary, finished ? '本场已结束' : '房间已解散', subtitle, '返回大厅', null);
+  } else {
+    toast(subtitle, true);
+  }
+}
+
+// onVoteResult 处理一轮解散投票结束：拒绝时提示是谁拒绝，通过后等待 RoomClosed。
+function onVoteResult(result) {
+  if (!result) return;
+  const initiator = seatName(result.initiatorSeat);
+  if (result.passed) {
+    toast('全员同意解散，房间即将关闭');
+    log(`${initiator} 发起的解散投票已通过`);
+    return;
+  }
+  const rejector = Number(result.rejectorSeat) >= 0 ? seatName(result.rejectorSeat) : '有玩家';
+  toast(`${rejector} 拒绝了 ${initiator} 发起的解散投票`, true);
+  log(`解散投票被 ${rejector} 拒绝，10 秒后可再次发起`);
+  renderRoom();
 }
 
 /* ============================== 事件 ============================== */
@@ -1721,7 +1837,11 @@ function renderRoom() {
 
   const self = selfRoomPlayer();
   const isOwner = self && S.room.ownerId === S.session.userId;
-  $('#btn-dissolve').classList.toggle('hidden', !isOwner);
+  const playing = S.room.status === 'playing';
+  const hasVote = !!S.room.dissolveVote;
+  $('#btn-dissolve').classList.toggle('hidden', !isOwner || playing);
+  $('#btn-leave').classList.toggle('hidden', playing);
+  $('#btn-vote-dissolve').classList.toggle('hidden', !playing || hasVote);
   $('#btn-auto').textContent = S.auto ? '托管：开' : '托管：关';
   $('#btn-auto').classList.toggle('primary', S.auto);
 
@@ -1730,6 +1850,7 @@ function renderRoom() {
   renderRulesSummary();
   renderTable();
   renderReadyBar();
+  renderVoteBar();
   syncLocationConfirmUI();
   renderLog();
   updateDeadlines();
@@ -1757,6 +1878,14 @@ function renderPlayersPanel() {
     const tags = [];
     if (S.room.ownerId === p.userId) tags.push('<span class="tag owner">房主</span>');
     if (p.ready) tags.push('<span class="tag ready">已准备</span>');
+    const offlineDeadline = Number(p.offlineDeadlineMs || 0);
+    if (p.trustee) {
+      tags.push('<span class="tag warn">托管中</span>');
+    } else if (offlineDeadline > 0) {
+      const offlineLabel = S.room.status === 'playing' ? '托管' : '退出';
+      const remain = Math.max(0, offlineDeadline - Date.now());
+      tags.push(`<span class="tag warn" data-offline-deadline="${offlineDeadline}" data-offline-label="${offlineLabel}">掉线 ${fmtCountdown(remain)} 后${offlineLabel}</span>`);
+    }
     if (conflictIDs.has(p.userId)) {
       tags.push(p.locationConfirmed
         ? '<span class="tag ready">已确认</span>'
@@ -2133,6 +2262,52 @@ function renderReadyBar() {
   btn.classList.toggle('ghost', !!self?.ready);
 }
 
+// renderVoteBar 渲染行牌中的解散投票面板。
+function seatName(seat) {
+  const p = (S.room?.players || []).find((x) => Number(x.seat) === Number(seat));
+  return p ? (p.nickname || p.username || '玩家') : `座位 ${Number(seat) + 1}`;
+}
+
+function voteStandingsText() {
+  const room = S.room;
+  if (!room) return '';
+  const completed = room.status === 'playing'
+    ? Math.max(0, Number(room.currentRound || 0) - 1)
+    : Number(room.currentRound || 0);
+  const parts = [...(room.players || [])]
+    .sort((a, b) => Number(a.seat) - Number(b.seat))
+    .map((p) => `${esc(p.nickname || p.username || '玩家')} ${fmtDelta(totalDelta(p.seat))}`);
+  return `本场已完成 ${completed}/${Number(room.rounds || 0)} 局：${parts.join(' · ')}`;
+}
+
+function renderVoteBar() {
+  const bar = $('#vote-bar');
+  if (!bar) return;
+  const vote = S.room?.dissolveVote;
+  const playing = S.room?.status === 'playing';
+  bar.classList.toggle('hidden', !(playing && vote));
+  if (!playing || !vote) return;
+  const self = selfRoomPlayer();
+  const agree = (vote.agreeSeats || []).map(seatName);
+  const pending = (vote.pendingSeats || []).map(seatName);
+  $('#vote-summary').innerHTML =
+    `<div><b>解散投票</b>：由 ${esc(seatName(vote.initiatorSeat))} 发起，需所有在线玩家同意</div>
+     <div>已同意：${agree.length ? agree.map((n) => esc(n)).join('、') : '—'}</div>
+     <div>待表决：${pending.length ? pending.map((n) => esc(n)).join('、') : '—'}</div>
+     <div class="vote-standings">${voteStandingsText()}</div>`;
+  const selfSeat = self ? Number(self.seat) : -1;
+  const canVote = selfSeat >= 0
+    && (vote.pendingSeats || []).some((s) => Number(s) === selfSeat);
+  const actions = $('#vote-actions');
+  if (canVote) {
+    actions.innerHTML = '<button class="btn primary" data-vote-agree>同意解散</button><button class="btn ghost" data-vote-reject>拒绝</button>';
+    actions.querySelector('[data-vote-agree]').addEventListener('click', () => voteDissolve(true));
+    actions.querySelector('[data-vote-reject]').addEventListener('click', () => voteDissolve(false));
+  } else {
+    actions.innerHTML = '<span class="muted">你已同意，等待其他在线玩家…</span>';
+  }
+}
+
 // renderLocationWarning 渲染房间内的位置相近横幅；只展示昵称。
 function renderLocationWarning() {
   const box = $('#location-warning');
@@ -2237,7 +2412,33 @@ function updateDeadlines() {
   } else {
     roomNode.textContent = '';
   }
+  // 掉线宽限倒计时：只更新文字，避免每 500ms 重建整个玩家面板。
+  $$('#players-panel [data-offline-deadline]').forEach((node) => {
+    const deadline = Number(node.dataset.offlineDeadline || 0);
+    const label = node.dataset.offlineLabel || '托管';
+    if (!deadline) return;
+    const remain = deadline - now;
+    node.textContent = remain > 0
+      ? `掉线 ${fmtCountdown(remain)} 后${label}`
+      : `掉线超时，即将${label}`;
+  });
+  updateVoteButton(now);
   if (S.game) $('#center-meta').innerHTML = centerMetaHtml(now);
+}
+
+// updateVoteButton 控制「投票解散」按钮在冷却期内的禁用与倒计时文案。
+function updateVoteButton(now) {
+  const btn = $('#btn-vote-dissolve');
+  if (!btn) return;
+  if (!S.room || S.room.status !== 'playing' || S.room.dissolveVote) return;
+  const cooldown = Number(S.room.voteCooldownUntilMs || 0);
+  if (cooldown > now) {
+    btn.disabled = true;
+    btn.textContent = `解散投票（${Math.ceil((cooldown - now) / 1000)}s）`;
+  } else {
+    btn.disabled = false;
+    btn.textContent = '投票解散';
+  }
 }
 
 // centerMetaHtml 同时用于整表渲染和 500ms 倒计时刷新，保留“当前/打牌”信息。
@@ -3319,6 +3520,7 @@ function bindEvents() {
   $('#btn-competition-join').addEventListener('click', showJoinCompetitionModal);
   $('#btn-dissolve').addEventListener('click', dissolveRoom);
   $('#btn-leave').addEventListener('click', leaveRoom);
+  $('#btn-vote-dissolve').addEventListener('click', openVoteDissolveConfirm);
   $('#btn-ready').addEventListener('click', toggleReady);
   $('#btn-location-confirm').addEventListener('click', confirmLocation);
   $('#btn-auto').addEventListener('click', toggleAuto);

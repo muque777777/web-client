@@ -169,6 +169,7 @@
           <button id="btn-voice" class="btn small">语音</button>
           <button id="btn-auto" class="btn small">托管：关</button>
           <button id="btn-room-history" class="btn small">牌局历史</button>
+          <button id="btn-vote-dissolve" class="btn small danger hidden">投票解散</button>
           <button id="btn-dissolve" class="btn small danger hidden">解散房间</button>
           <button id="btn-leave" class="btn small ghost">退出房间</button>
         </div>
@@ -230,11 +231,16 @@
         <div class="ready-players" id="ready-players"></div>
         <button id="btn-ready" class="btn primary">准备</button>
       </div>
+
+      <div id="vote-bar" class="ready-bar vote-bar hidden">
+        <div id="vote-summary" class="vote-summary"></div>
+        <div id="vote-actions" class="vote-actions"></div>
+      </div>
     </section>
   </div>
 
   <div id="modal-root"></div>
   <div id="toast-root"></div>
-  <script src="app.js?v=27"></script>
+  <script src="app.js?v=28"></script>
 </body>
 </html>

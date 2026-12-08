@@ -352,6 +352,10 @@ code { background: rgba(0,0,0,.35); padding: 1px 5px; border-radius: 5px; color:
 .ready-players { display: flex; gap: 8px; flex-wrap: wrap; flex: 1; }
 .ready-chip { font-size: 12px; padding: 4px 9px; border-radius: 999px; background: rgba(255,255,255,.07); color: var(--muted); }
 .ready-chip.ready { background: rgba(62,166,114,.2); color: #8fe0b4; }
+.vote-bar { align-items: flex-start; }
+.vote-summary { flex: 1 1 100%; font-size: 13px; line-height: 1.7; }
+.vote-summary .vote-standings { color: var(--muted); font-size: 12px; }
+.vote-actions { display: flex; gap: 8px; flex-wrap: wrap; width: 100%; }
 .location-warning {
   flex: 1 1 100%; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
   padding: 8px 10px; border-radius: 10px;
