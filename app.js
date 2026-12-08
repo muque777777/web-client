@@ -135,7 +135,7 @@ let protoRoot = null;
 let voiceAudio = null;
 const T = {};
 // proto 与 app.js 共用版本号：改协议后同时递增，避免浏览器命中旧缓存。
-const PROTO_VER = '23';
+const PROTO_VER = '24';
 
 /* ============================== 工具 ============================== */
 
@@ -746,8 +746,10 @@ function openSessionSummaryModal(summary, title, subtitle, okLabel, onOk) {
 
 function openVoteDissolveConfirm() {
   if (!S.room) return;
+  const playing = S.room.status === 'playing';
   openSessionSummaryModal(roomSummaryFromState(), '发起解散投票？',
-    '本局进行中，需所有在线玩家同意后才会解散。', '发起投票', () => voteDissolve(true));
+    playing ? '本局进行中，需所有在线玩家同意后才会解散。' : '本场未结束，需所有在线玩家同意后才会解散。',
+    '发起投票', () => voteDissolve(true));
 }
 
 function voteDissolve(agree) {
@@ -758,9 +760,14 @@ function voteDissolve(agree) {
   });
 }
 
+// inSession 表示一场牌局已开打（行牌或局间）：禁止自由退出与房主单方解散，只能投票。
+function inSession() {
+  return S.room?.status === 'playing' || S.room?.status === 'between_rounds';
+}
+
 function dissolveRoom() {
   if (!S.roomId) return;
-  if (S.room && S.room.status === 'playing') {
+  if (inSession()) {
     openVoteDissolveConfirm();
     return;
   }
@@ -770,8 +777,8 @@ function dissolveRoom() {
 }
 
 function leaveRoom() {
-  if (S.room && S.room.status === 'playing') {
-    toast('行牌中不能退出房间，请发起解散投票', true);
+  if (inSession()) {
+    toast('牌局进行中不能退出房间，请发起解散投票', true);
     return;
   }
   // 离开必须通知服务端并清空恢复信息，否则后续 RoomState / Welcome 会把玩家拉回房间。
@@ -1522,13 +1529,13 @@ function handleWireError(err) {
     renderRecentRoom();
     return;
   }
-  // 行牌中的退出/解散限制与投票冷却，给出可直接照做的提示。
+  // 牌局中的退出/解散限制与投票冷却，给出可直接照做的提示。
   if (code === 2008) {
-    toast('行牌中解散需要所有在线玩家同意，请先发起解散投票', true);
+    toast('牌局进行中解散需要所有在线玩家同意，请先发起解散投票', true);
     return;
   }
   if (code === 2009) {
-    toast('行牌中不能退出房间，请发起解散投票', true);
+    toast('牌局进行中不能退出房间，请发起解散投票', true);
     return;
   }
   if (code === 2010) {
@@ -1837,11 +1844,11 @@ function renderRoom() {
 
   const self = selfRoomPlayer();
   const isOwner = self && S.room.ownerId === S.session.userId;
-  const playing = S.room.status === 'playing';
+  const session = inSession();
   const hasVote = !!S.room.dissolveVote;
-  $('#btn-dissolve').classList.toggle('hidden', !isOwner || playing);
-  $('#btn-leave').classList.toggle('hidden', playing);
-  $('#btn-vote-dissolve').classList.toggle('hidden', !playing || hasVote);
+  $('#btn-dissolve').classList.toggle('hidden', !isOwner || session);
+  $('#btn-leave').classList.toggle('hidden', session);
+  $('#btn-vote-dissolve').classList.toggle('hidden', !session || hasVote);
   $('#btn-auto').textContent = S.auto ? '托管：开' : '托管：关';
   $('#btn-auto').classList.toggle('primary', S.auto);
 
@@ -1882,7 +1889,7 @@ function renderPlayersPanel() {
     if (p.trustee) {
       tags.push('<span class="tag warn">托管中</span>');
     } else if (offlineDeadline > 0) {
-      const offlineLabel = S.room.status === 'playing' ? '托管' : '退出';
+      const offlineLabel = inSession() ? '托管' : '退出';
       const remain = Math.max(0, offlineDeadline - Date.now());
       tags.push(`<span class="tag warn" data-offline-deadline="${offlineDeadline}" data-offline-label="${offlineLabel}">掉线 ${fmtCountdown(remain)} 后${offlineLabel}</span>`);
     }
@@ -2262,7 +2269,7 @@ function renderReadyBar() {
   btn.classList.toggle('ghost', !!self?.ready);
 }
 
-// renderVoteBar 渲染行牌中的解散投票面板。
+// renderVoteBar 渲染牌局中的解散投票面板。
 function seatName(seat) {
   const p = (S.room?.players || []).find((x) => Number(x.seat) === Number(seat));
   return p ? (p.nickname || p.username || '玩家') : `座位 ${Number(seat) + 1}`;
@@ -2284,9 +2291,9 @@ function renderVoteBar() {
   const bar = $('#vote-bar');
   if (!bar) return;
   const vote = S.room?.dissolveVote;
-  const playing = S.room?.status === 'playing';
-  bar.classList.toggle('hidden', !(playing && vote));
-  if (!playing || !vote) return;
+  const session = inSession();
+  bar.classList.toggle('hidden', !(session && vote));
+  if (!session || !vote) return;
   const self = selfRoomPlayer();
   const agree = (vote.agreeSeats || []).map(seatName);
   const pending = (vote.pendingSeats || []).map(seatName);
@@ -2430,7 +2437,7 @@ function updateDeadlines() {
 function updateVoteButton(now) {
   const btn = $('#btn-vote-dissolve');
   if (!btn) return;
-  if (!S.room || S.room.status !== 'playing' || S.room.dissolveVote) return;
+  if (!inSession() || S.room.dissolveVote) return;
   const cooldown = Number(S.room.voteCooldownUntilMs || 0);
   if (cooldown > now) {
     btn.disabled = true;
