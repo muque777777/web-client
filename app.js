@@ -1621,6 +1621,7 @@ const ROOM_CLOSED_REASON = {
   voted: '全员同意解散，房间已关闭',
   owner_offline: '房主掉线超时，房间已解散',
   timeout: '房间长时间无行动，已自动解散',
+  banned: '有玩家因账号封禁，牌局已结束',
 };
 
 function onRoomClosed(closed) {
