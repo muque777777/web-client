@@ -135,7 +135,7 @@ let protoRoot = null;
 let voiceAudio = null;
 const T = {};
 // proto 与 app.js 共用版本号：改协议后同时递增，避免浏览器命中旧缓存。
-const PROTO_VER = '25';
+const PROTO_VER = '26';
 
 /* ============================== 工具 ============================== */
 
@@ -146,6 +146,17 @@ function esc(text) {
   return String(text == null ? '' : text)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+// avatarHtml 渲染圆形头像；无头像或加载失败时显示昵称首字。
+function avatarHtml(url, name, className = 'player-avatar') {
+  const label = String(name || '').trim() || '玩家';
+  const initial = esc(label.slice(0, 1));
+  const safeURL = typeof url === 'string' && /^https?:\/\//i.test(url) ? esc(url) : '';
+  const img = safeURL
+    ? `<img src="${safeURL}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">`
+    : '';
+  return `<div class="${className}">${img}<span>${initial}</span></div>`;
 }
 function b64encode(bytes) {
   let binary = '';
@@ -1913,6 +1924,7 @@ function renderPlayersPanel() {
     if (self) tags.push('<span class="tag">我</span>');
     return `<div class="player-row ${self ? 'self' : ''}">
       <div class="player-seat">${Number(p.seat) + 1}</div>
+      ${avatarHtml(p.avatarUrl, p.nickname || p.username)}
       <div class="player-main">
         <div class="player-name">${esc(p.nickname || p.username || '玩家')}</div>
         <div class="player-tags">${tags.join('')}</div>
