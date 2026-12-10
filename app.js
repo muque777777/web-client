@@ -114,6 +114,8 @@ const S = {
   room: null,
   game: null,
   lastResult: null,
+  lastSession: null,
+  pendingSession: null,
   selectedCard: null,
   auto: false,
   autoKey: '',
@@ -755,8 +757,51 @@ function openSessionSummaryModal(summary, title, subtitle, okLabel, onOk) {
   });
 }
 
-function openVoteDissolveConfirm() {
-  if (!S.room) return;
+// sessionResultHtml 场结算榜：按名次排序，展示每人本场净得分。
+function sessionResultHtml(result) {
+  const ranks = result.ranks || [];
+  const rows = [...(result.scores || [])]
+    .map((s) => ({ ...s, rank: Number(ranks[Number(s.seat)] || 0) }))
+    .sort((a, b) => (a.rank || 99) - (b.rank || 99) || Number(a.seat) - Number(b.seat))
+    .map((s) => {
+      const delta = Number(s.delta || 0);
+      const rank = s.rank ? `第 ${s.rank} 名` : '';
+      return `<div class="total-row"><span>${rank ? `<b class="muted">${rank}</b> ` : ''}${esc(s.nickname || s.userId || '玩家')}</span><b class="${deltaClass(delta)}">${fmtDelta(delta)}</b></div>`;
+    }).join('') || '<div class="muted">--</div>';
+  return `<div class="total-deltas">${rows}</div>`;
+}
+
+function openSessionResultModal(result) {
+  if (!result) return;
+  const completed = Number(result.completedRounds || 0);
+  const total = Number(result.totalRounds || 0);
+  const subtitle = `已完成 ${completed}/${total} 局${result.aborted ? '（本场中断）' : ''}`;
+  openModal(`<div class="modal-mask"><div class="modal">
+    <h2>本场结算</h2>
+    <div class="modal-sub">${esc(subtitle)}</div>
+    ${sessionResultHtml(result)}
+    <div class="modal-actions">
+      <button class="btn primary" data-close>返回准备</button>
+    </div>
+  </div></div>`);
+}
+
+// onSessionResult 处理场结算：保留最近一场供回看；正场结算自动弹窗，
+// 中断场（aborted）由随后的 RoomClosed 弹窗统一展示，避免重复弹窗。
+function onSessionResult(result) {
+  if (!result) return;
+  S.lastSession = result;
+  renderRoom();
+  if (result.aborted) return;
+  // 最后一局结算弹窗可能刚打开：等玩家关闭后再弹场结算，避免直接被覆盖。
+  if (S.modal) {
+    S.pendingSession = result;
+    return;
+  }
+  openSessionResultModal(result);
+}
+
+function openVoteDissolveConfirm() {  if (!S.room) return;
   const playing = S.room.status === 'playing';
   openSessionSummaryModal(roomSummaryFromState(), '发起解散投票？',
     playing ? '本局进行中，需所有在线玩家同意后才会解散。' : '本场未结束，需所有在线玩家同意后才会解散。',
@@ -804,6 +849,8 @@ function clearRoomState() {
   S.room = null;
   S.game = null;
   S.lastResult = null;
+  S.lastSession = null;
+  S.pendingSession = null;
   S.roomId = null;
   S.competitionId = '';
   S.epoch = 0;
@@ -1606,6 +1653,9 @@ function handleRoomEvent(ev) {
     case 'result':
       onGameResult(ev.result);
       break;
+    case 'sessionResult':
+      onSessionResult(ev.sessionResult);
+      break;
     case 'voice':
       onVoiceEvent(ev.voice);
       break;
@@ -1720,6 +1770,10 @@ function onRoomSnapshot(snapshot) {
     S.lastResult = snapshot.result;
     renderRoom();
     showResultModal(snapshot.result);
+  }
+  if (snapshot.hasLastSession) {
+    S.lastSession = snapshot.lastSession;
+    renderRoom();
   }
 }
 
@@ -2267,6 +2321,8 @@ function renderReadyBar() {
   const visible = status === 'waiting' || status === 'between_rounds';
   bar.classList.toggle('hidden', !visible);
   if (!visible) return;
+  const lastBtn = $('#btn-last-session');
+  if (lastBtn) lastBtn.classList.toggle('hidden', !S.lastSession);
   const players = S.room?.players || [];
   const self = selfRoomPlayer();
   const round = Number(S.room.currentRound || 0);
@@ -2820,6 +2876,9 @@ function closeModal() {
   S.modal = null;
   S.modalAction = false;
   S.locationModalOpen = false;
+  const pending = S.pendingSession;
+  S.pendingSession = null;
+  if (pending) setTimeout(() => { if (!S.modal && S.room) openSessionResultModal(pending); }, 0);
   if (S.auto) setTimeout(maybeAutoReady, 80);
 }
 
@@ -3553,6 +3612,9 @@ function bindEvents() {
   $('#btn-leave').addEventListener('click', leaveRoom);
   $('#btn-vote-dissolve').addEventListener('click', openVoteDissolveConfirm);
   $('#btn-ready').addEventListener('click', toggleReady);
+  $('#btn-last-session').addEventListener('click', () => {
+    if (S.lastSession) openSessionResultModal(S.lastSession);
+  });
   $('#btn-location-confirm').addEventListener('click', confirmLocation);
   $('#btn-auto').addEventListener('click', toggleAuto);
   $('#btn-voice').addEventListener('click', showVoiceModal);
