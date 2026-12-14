@@ -31,6 +31,7 @@ const TYPE_NAMES = [
   'ListRechargeOrdersRequest', 'ListRechargeOrdersResponse',
   'InventoryItem', 'ListInventoryRequest', 'ListInventoryResponse',
   'PurchaseItemRequest', 'PurchaseItemResponse',
+  'MatchRoomRequest', 'ChangeTableRequest', 'SetTrusteeRequest',
 ];
 
 const OP_READY = 1;
@@ -118,6 +119,8 @@ const S = {
   pendingSession: null,
   selectedCard: null,
   auto: false,
+  // trusteeMode: '' | 'smart' | 'normal'，由服务端托管；auto 仅用于自动准备与结算弹窗。
+  trusteeMode: '',
   autoKey: '',
   autoReadyKey: '',
   logs: [],
@@ -137,7 +140,7 @@ let protoRoot = null;
 let voiceAudio = null;
 const T = {};
 // proto 与 app.js 共用版本号：改协议后同时递增，避免浏览器命中旧缓存。
-const PROTO_VER = '26';
+const PROTO_VER = '29';
 
 /* ============================== 工具 ============================== */
 
@@ -154,7 +157,8 @@ function esc(text) {
 function avatarHtml(url, name, className = 'player-avatar') {
   const label = String(name || '').trim() || '玩家';
   const initial = esc(label.slice(0, 1));
-  const safeURL = typeof url === 'string' && /^https?:\/\//i.test(url) ? esc(url) : '';
+  // 允许 https、内联图片与站内相对路径（机器人头像使用内联 SVG，避免依赖静态资源）。
+  const safeURL = typeof url === 'string' && /^(https?:\/\/|data:image\/|\/[^/])/i.test(url) ? esc(url) : '';
   const img = safeURL
     ? `<img src="${safeURL}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">`
     : '';
@@ -294,6 +298,7 @@ function forceRelogin(reason) {
   S.resumeToken = '';
   S.reconnectAttempts = 0;
   S.auto = false;
+  S.trusteeMode = '';
   S.replaced = false;
   setConnStatus('实时连接：未登录', '');
   ['auto', 'roomId', 'resumeToken', 'epoch', 'lastSeq'].forEach((key) => setStored(key, null));
@@ -694,6 +699,7 @@ async function createRoom() {
       rounds: Number($('#create-rounds').value),
       rules: readRulesForm(),
       competitionId,
+      training: !!($('#create-training') && $('#create-training').checked),
       ...geoCoords(),
     },
   }, { toast: '正在创建房间…' });
@@ -705,6 +711,27 @@ async function joinRoom() {
   if (!/^\d{6}$/.test(code)) return toast('请输入 6 位数字房间号', true);
   markPending('#btn-join');
   beginIntent({ kind: 'join', roomId: code, ...geoCoords() }, { toast: `正在加入房间 ${code}…` });
+}
+
+// matchRoom 进入 3 人匹配池：一场固定 4 局，打满后留在原桌重新准备。
+function matchRoom() {
+  if (!S.session) return toast('请先登录', true);
+  if ($('#btn-match') && $('#btn-match').disabled) return;
+  markPending('#btn-match');
+  beginIntent({
+    kind: 'match',
+    req: { gameMode: 'classic', rounds: 4, ...geoCoords() },
+  }, { toast: '正在匹配 3 人牌桌…' });
+}
+
+// changeTable 场结束后换桌：匹配房会立即按原配置重新匹配。
+function changeTable() {
+  if (!S.roomId) return;
+  if (inSession() || Number(S.room?.currentRound || 0) > 0) {
+    toast('本场尚未结束，打完一场后才能换桌', true);
+    return;
+  }
+  sendRoomCmd('changeTable', 'ChangeTableRequest', {});
 }
 
 function roomSummaryFromState() {
@@ -784,6 +811,11 @@ function openSessionResultModal(result) {
       <button class="btn primary" data-close>返回准备</button>
     </div>
   </div></div>`);
+  // 托管时无人点击「返回准备」：短暂展示后自动关闭，让自动准备继续，避免被场结算卡住。
+  if (S.auto) {
+    const opened = S.modal;
+    setTimeout(() => { if (S.modal === opened) closeModal(); }, 6000);
+  }
 }
 
 // onSessionResult 处理场结算：保留最近一场供回看；正场结算自动弹窗，
@@ -823,6 +855,10 @@ function inSession() {
 
 function dissolveRoom() {
   if (!S.roomId) return;
+  if (S.room?.matchmaking) {
+    toast('匹配房没有房主，无法解散房间', true);
+    return;
+  }
   if (inSession()) {
     openVoteDissolveConfirm();
     return;
@@ -861,6 +897,10 @@ function clearRoomState() {
   S.locationConfirmSent = false;
   S.logs = [];
   S.pendingIntent = null;
+  S.auto = false;
+  S.trusteeMode = '';
+  S.autoKey = '';
+  S.autoReadyKey = '';
   setStored('roomId', null);
   setStored('resumeToken', null);
   setStored('epoch', null);
@@ -1560,6 +1600,8 @@ function onSocketReady() {
     } else if (intent.kind === 'join') {
       const geo = Number.isFinite(intent.lat) ? { lat: intent.lat, lng: intent.lng } : geoCoords();
       sendRoomCmd('join', 'JoinRoomRequest', { roomId: intent.roomId, ...geo });
+    } else if (intent.kind === 'match') {
+      sendRoomCmd('match', 'MatchRoomRequest', intent.req || {});
     } else if (intent.kind === 'resume') {
       sendControl('resume', 'Resume', {
         roomId: intent.roomId, epoch: S.epoch, lastSeq: S.lastSeq, resumeToken: S.resumeToken || '',
@@ -1688,6 +1730,13 @@ const ROOM_CLOSED_REASON = {
 function onRoomClosed(closed) {
   const reason = closed?.reason || '';
   const summary = closed?.summary || null;
+  // 换桌离开是主动行为：静默清理，随后服务端会下发新房间快照。
+  if (reason === 'left') {
+    clearRoomState();
+    showView('lobby');
+    renderRecentRoom();
+    return;
+  }
   const finished = reason === 'finished';
   const subtitle = ROOM_CLOSED_REASON[reason] || '房间已关闭，已返回大厅';
   const hasScores = !!(summary && (summary.scores || []).length);
@@ -1724,6 +1773,12 @@ function onRoomState(room) {
   // 确认已被服务端接受后清空本地标记，下一次（如新玩家进房）需要重新确认时可正常弹窗。
   const selfNow = selfRoomPlayer();
   if (selfNow && selfNow.locationConfirmed) S.locationConfirmSent = false;
+  // 以服务端下发的托管模式为准，支持多端同步；自动托管由服务端代打，不改变手动模式。
+  if (selfNow) {
+    S.trusteeMode = selfNow.trusteeMode || '';
+    S.auto = !!S.trusteeMode;
+    if (S.auto) maybeAutoReady();
+  }
   if (room.roomId) {
     S.roomId = room.roomId;
     setStored('roomId', room.roomId);
@@ -1779,8 +1834,12 @@ function onRoomSnapshot(snapshot) {
 
 function onLocationConflict(event) {
   const names = (event.nicknames || []).filter(Boolean);
-  if (!names.length) return;
-  const text = `检测到 ${names.join('、')} 位置相近，需确认后才能开局`;
+  const reasons = (event.reasons || []).filter(Boolean);
+  const level = Number(event.riskLevel || 0);
+  if (!names.length && !reasons.length) return;
+  const prefix = level >= 2 ? '高风险提示' : '风控提示';
+  const detail = reasons.length ? reasons.join('、') : `${names.join('、')} 位置相近`;
+  const text = `${prefix}：${detail}（仅提示，不影响开局）`;
   toast(text);
   log(text);
   syncLocationConfirmUI();
@@ -1917,17 +1976,21 @@ function renderRoom() {
   $('#room-round').textContent = String(S.room.currentRound || (S.game ? S.game.round || 0 : 0) || 0);
   $('#room-rounds').textContent = String(S.room.rounds || 1);
   $('#room-mode').textContent = S.room.gameMode || '';
+  $('#room-training').classList.toggle('hidden', !S.room.training);
   $('#room-competition').textContent = S.competitionId ? '· 比赛 ' + S.competitionId : '';
 
   const self = selfRoomPlayer();
-  const isOwner = self && S.room.ownerId === S.session.userId;
+  const isMatchRoom = !!S.room.matchmaking;
+  const isOwner = !isMatchRoom && self && S.room.ownerId === S.session.userId;
   const session = inSession();
   const hasVote = !!S.room.dissolveVote;
-  $('#btn-dissolve').classList.toggle('hidden', !isOwner || session);
+  $('#btn-dissolve').classList.toggle('hidden', !isOwner || session || isMatchRoom);
   $('#btn-leave').classList.toggle('hidden', session);
-  $('#btn-vote-dissolve').classList.toggle('hidden', !session || hasVote);
-  $('#btn-auto').textContent = S.auto ? '托管：开' : '托管：关';
-  $('#btn-auto').classList.toggle('primary', S.auto);
+  $('#btn-vote-dissolve').classList.toggle('hidden', !session || hasVote || isMatchRoom);
+  const canChangeTable = !!S.room.matchmaking && !session && Number(S.room.currentRound || 0) === 0;
+  $('#btn-change-table').classList.toggle('hidden', !canChangeTable);
+  $('#btn-auto').textContent = trusteeLabel(S.trusteeMode);
+  $('#btn-auto').classList.toggle('primary', !!S.trusteeMode);
 
   renderPlayersPanel();
   renderTotalDeltas();
@@ -2411,14 +2474,15 @@ function renderLocationWarning() {
   const text = $('#location-warning-text');
   if (self && !self.locationConfirmed && involved.some((p) => p.userId === self.userId)) {
     const others = involved.filter((p) => p.userId !== self.userId).map(nameOf).join('、') || '—';
-    text.textContent = `检测到与您位置相近的玩家：${others}，确认后才能开局`;
+    text.textContent = `提示：与 ${others} 位置/网络相近，仅作提示，不影响开局`;
   } else if (S.locationConfirmSent) {
-    text.textContent = '已提交确认，等待其他玩家确认…';
+    text.textContent = '已记录提示确认';
   } else {
-    text.textContent = `检测到 ${involved.map(nameOf).join('、')} 位置相近，等待确认后才能开局`;
+    text.textContent = `提示：${involved.map(nameOf).join('、')} 位置/网络相近，仅作提示，不影响开局`;
   }
   const btn = $('#btn-location-confirm');
-  if (btn) btn.classList.toggle('hidden', !selfNeedsLocationConfirm() || S.locationConfirmSent);
+  // 风控仅提示，不再要求确认，隐藏确认按钮避免误解。
+  if (btn) btn.classList.add('hidden');
 }
 
 // syncLocationConfirmUI 根据服务端状态打开/关闭本人确认弹窗，并刷新横幅。
@@ -2441,51 +2505,10 @@ function haversineMeters(a, b) {
 }
 
 function syncLocationConfirmUI() {
+  // 风控只提示、不阻断：不再弹出强制确认弹窗，仅刷新横幅。
   renderLocationWarning();
-  const need = selfNeedsLocationConfirm();
-  // 提交后迟迟未收到服务端确认（如丢帧或断线），8 秒后放开通知重试，避免弹窗永久锁死。
-  if (S.locationConfirmSent && Date.now() - (S.locationConfirmSentAt || 0) > 8000) {
-    S.locationConfirmSent = false;
-    S.locationConfirmSentAt = 0;
+  if (S.locationModalOpen) {
     S.locationModalOpen = false;
-    closeModal();
-    toast('位置确认未生效，请重试', true);
-  }
-  if (need && !S.locationModalOpen) {
-    const self = selfRoomPlayer();
-    const locations = new Map((S.room?.conflictLocations || []).map((l) => [l.userId, l]));
-    const selfLoc = self ? locations.get(self.userId) : null;
-    const rows = locationConflictPlayers().map((p) => {
-      const name = p.nickname || p.username || '玩家';
-      const l = locations.get(p.userId);
-      let detail = '位置未知';
-      if (l) {
-        const coord = formatLatLng(l);
-        if (self && p.userId === self.userId) {
-          detail = `我的位置：${coord}`;
-        } else if (selfLoc) {
-          detail = `${coord}（距您约 ${Math.round(haversineMeters(selfLoc, l))} 米）`;
-        } else {
-          detail = coord;
-        }
-      }
-      return `<li><b>${esc(name)}</b><span>${esc(detail)}</span></li>`;
-    }).join('');
-    openModal(`<div class="modal-mask"><div class="modal">
-      <h2>位置相近提示</h2>
-      <div class="modal-sub">检测到以下玩家位置相近，请确认后继续本局：</div>
-      <ul class="location-list">${rows}</ul>
-      <div class="modal-actions">
-        <button class="btn ghost" data-location-leave>退出房间</button>
-        <button class="btn primary" data-location-confirm>确认继续</button>
-      </div>
-    </div></div>`, { locked: true });
-    S.locationModalOpen = true;
-    const confirmBtn = $('#modal-root [data-location-confirm]');
-    if (confirmBtn) confirmBtn.addEventListener('click', confirmLocation);
-    const leaveBtn = $('#modal-root [data-location-leave]');
-    if (leaveBtn) leaveBtn.addEventListener('click', leaveRoom);
-  } else if (!need && S.locationModalOpen) {
     closeModal();
   }
 }
@@ -2666,15 +2689,28 @@ function openChiModal() {
   });
 }
 
+function trusteeLabel(mode) {
+  if (mode === 'smart') return '托管：智能';
+  if (mode === 'normal') return '托管：普通';
+  return '托管：关';
+}
+
+// toggleAuto 在 关 → 智能托管 → 普通托管 之间循环；出牌统一由服务端执行。
 function toggleAuto() {
-  S.auto = !S.auto;
-  $('#btn-auto').textContent = S.auto ? '托管：开' : '托管：关';
-  $('#btn-auto').classList.toggle('primary', S.auto);
-  toast(S.auto ? '已开启托管，将自动打牌/响应' : '已关闭托管');
-  if (S.auto) {
-    maybeAutoReady();
-    autoAct();
+  if (!S.roomId) return toast('进入房间后才能托管', true);
+  const next = S.trusteeMode === '' ? 'smart' : S.trusteeMode === 'smart' ? 'normal' : '';
+  S.trusteeMode = next;
+  S.auto = next !== '';
+  if (!sendRoomCmd('setTrustee', 'SetTrusteeRequest', { enabled: next !== '', mode: next })) {
+    S.trusteeMode = '';
+    S.auto = false;
   }
+  $('#btn-auto').textContent = trusteeLabel(S.trusteeMode);
+  $('#btn-auto').classList.toggle('primary', !!S.trusteeMode);
+  toast(next === 'smart' ? '已开启智能托管，按推荐出牌'
+    : next === 'normal' ? '已开启普通托管，不会主动吃'
+      : '已关闭托管');
+  if (S.auto) maybeAutoReady();
 }
 
 function maybeAutoReady() {
@@ -2756,7 +2792,8 @@ function autoDelay() {
 }
 
 function autoAct() {
-  if (!S.auto || !S.game) return;
+  // 服务端托管已接管出牌与响应，客户端只保留自动准备，避免重复操作。
+  if (!S.auto || S.trusteeMode || !S.game) return;
   const g = S.game;
   if (g.phase === 'finished') return;
   const selfSeat = Number(g.selfSeat);
@@ -3503,7 +3540,8 @@ async function showHistoryDetail(roundId) {
     const nameBySeat = new Map((res.players || []).map((p) => [Number(p.seat), p.nickname || `玩家${Number(p.seat) + 1}`]));
     const historyPlayerName = (seat) => nameBySeat.get(Number(seat)) || `玩家${Number(seat) + 1}`;
     const players = (res.players || []).map((p) => `<tr>
-      <td>${Number(p.seat) + 1}</td><td>${esc(p.nickname || '玩家')}</td>
+      <td>${Number(p.seat) + 1}</td>
+      <td><div class="player-cell">${avatarHtml(p.avatarUrl, p.nickname, 'player-avatar small')}<span>${esc(p.nickname || '玩家')}</span></div></td>
       <td class="${deltaClass(p.delta)}">${fmtDelta(p.delta)}</td>
       <td class="${deltaClass(p.matchTotal)}">${fmtDelta(p.matchTotal)}</td></tr>`).join('');
     const actions = (res.actions || []).map((a) => {
@@ -3617,6 +3655,8 @@ function bindEvents() {
   });
   $('#btn-location-confirm').addEventListener('click', confirmLocation);
   $('#btn-auto').addEventListener('click', toggleAuto);
+  $('#btn-change-table').addEventListener('click', changeTable);
+  $('#btn-match').addEventListener('click', matchRoom);
   $('#btn-voice').addEventListener('click', showVoiceModal);
   window.addEventListener('beforeunload', () => { S.intentionalClose = true; });
   setInterval(updateDeadlines, 500);

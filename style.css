@@ -182,6 +182,8 @@ code { background: rgba(0,0,0,.35); padding: 1px 5px; border-radius: 5px; color:
 .player-avatar img {
   position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover;
 }
+.player-avatar.small { width: 24px; height: 24px; font-size: 11px; }
+.player-cell { display: flex; align-items: center; gap: 6px; }
 .player-main { min-width: 0; flex: 1; }
 .player-name { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .player-tags { display: flex; gap: 4px; margin-top: 3px; flex-wrap: wrap; }

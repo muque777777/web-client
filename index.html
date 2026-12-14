@@ -112,6 +112,7 @@
           <div class="switch-row">
             <label class="switch"><input type="checkbox" id="create-self-draw" checked><span>自摸翻倍</span></label>
             <label class="switch"><input type="checkbox" id="create-pay-all" checked><span>放炮包赔</span></label>
+            <label class="switch"><input type="checkbox" id="create-training"><span>训练房（1 真人 + 2 机器人）</span></label>
           </div>
           <div class="special-title">特殊玩法</div>
           <div id="special-plays" class="special-grid"></div>
@@ -124,6 +125,10 @@
             <input id="join-code" maxlength="6" inputmode="numeric" placeholder="输入 6 位房间号" autocomplete="off">
           </label>
           <button id="btn-join" class="btn primary wide">加入房间</button>
+          <div class="divider"></div>
+          <h3>3 人匹配</h3>
+          <p class="hint">一场固定 4 局，打满后全员准备开下一场；场间可换桌。</p>
+          <button id="btn-match" class="btn primary wide">开始匹配</button>
           <div class="divider"></div>
           <h3>最近的房间</h3>
           <div id="recent-room" class="muted">暂无</div>
@@ -162,12 +167,14 @@
           <span id="room-status" class="pill">waiting</span>
           <span class="muted">第 <b id="room-round">0</b> / <b id="room-rounds">1</b> 局</span>
           <span class="muted" id="room-mode"></span>
+          <span class="muted hidden" id="room-training">· 训练房</span>
           <span class="muted" id="room-competition"></span>
         </div>
         <div class="room-header-actions">
           <span class="deadline" id="room-deadline"></span>
           <button id="btn-voice" class="btn small">语音</button>
           <button id="btn-auto" class="btn small">托管：关</button>
+          <button id="btn-change-table" class="btn small hidden">换桌</button>
           <button id="btn-room-history" class="btn small">牌局历史</button>
           <button id="btn-vote-dissolve" class="btn small danger hidden">投票解散</button>
           <button id="btn-dissolve" class="btn small danger hidden">解散房间</button>
@@ -242,6 +249,6 @@
 
   <div id="modal-root"></div>
   <div id="toast-root"></div>
-  <script src="app.js?v=30"></script>
+  <script src="app.js?v=31"></script>
 </body>
 </html>
