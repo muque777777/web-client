@@ -51,10 +51,11 @@ const RANKS = ['', '一', '二', '三', '四', '五', '六', '七', '八', '九'
 const RANKS_UPPER = ['', '壹', '贰', '叁', '肆', '伍', '陆', '柒', '捌', '玖', '拾'];
 const SPECIAL_PLAYS = [
   [3, '三龙四坎'], [4, '归'], [5, '三招胡'], [6, '圈'], [7, '飞天'],
-  [8, '黑开'], [9, '困归'], [10, '红底'], [11, '堂底归'], [12, '二维码'], [13, '血战'],
+  [8, '黑摆'], [9, '困归'], [10, '红底'], [11, '堂底归'], [12, '二维码'], [13, '血战'],
+  [14, '水上漂'], [15, '海底捞'], [16, '海底炮'],
 ];
 const STATUS_LABEL = { waiting: '等待准备', playing: '行牌中', between_rounds: '局间准备', dissolved: '已解散' };
-const PHASE_LABEL = { declaring: '开局声明', playing: '行牌', claiming: '响应中', finished: '本局结束' };
+const PHASE_LABEL = { declaring: '开局声明', dealer_bao: '首舍补爆', playing: '行牌', claiming: '响应中', finished: '本局结束' };
 const MELD_LABEL = { 1: '碰', 2: '砍', 3: '招', 4: '垅', 5: '吃' };
 const ACTION_LABEL = {
   start: '开局', draw: '摸牌', discard: '打牌', keep: '过牌', quad: '招/垅',
@@ -63,10 +64,11 @@ const ACTION_LABEL = {
 const QIA_LUAN_LABEL = { 1: '恰2/乱2', 2: '恰5/乱6', 3: '恰8/乱8', 4: '恰8/乱10' };
 const PATTERN_LABEL = {
   self_draw: '自摸', qia_hu: '恰胡', luan_hu: '乱胡', red_hu: '红胡', black_hu: '黑胡',
-  gui: '归', circle: '圈', red_circle: '红圈', air_fly: '飞天', black_opening: '黑开',
+  gui: '归', circle: '圈', air_fly: '飞天', black_opening: '黑摆',
   three_long_four_kan: '三龙四坎', three_zhao: '三招胡', kun_hu: '坤胡', kun_gui: '困归',
   red_bottom: '红底', red_bottom_follow: '红底跟', hall_bottom_gui: '堂底归', qr_code: '二维码',
   bao_hu: '爆胡', sha_bao: '杀爆', ding_bao_hu: '顶爆胡',
+  water_drift: '水上漂', sea_bottom: '海底捞', sea_bottom_pao: '海底炮',
 };
 // 预设语音：编号必须与 service 端 internal/match/voice.go 保持一致，
 // 音频文件位于 web-client/audio/voice-<id>.m4a。
@@ -140,7 +142,7 @@ let protoRoot = null;
 let voiceAudio = null;
 const T = {};
 // proto 与 app.js 共用版本号：改协议后同时递增，避免浏览器命中旧缓存。
-const PROTO_VER = '29';
+const PROTO_VER = '30';
 
 /* ============================== 工具 ============================== */
 
@@ -713,15 +715,12 @@ async function joinRoom() {
   beginIntent({ kind: 'join', roomId: code, ...geoCoords() }, { toast: `正在加入房间 ${code}…` });
 }
 
-// matchRoom 进入 3 人匹配池：一场固定 4 局，打满后留在原桌重新准备。
+// matchRoom 进入 3 人匹配池：一场固定 1 局，参数全部由服务端设置。
 function matchRoom() {
   if (!S.session) return toast('请先登录', true);
   if ($('#btn-match') && $('#btn-match').disabled) return;
   markPending('#btn-match');
-  beginIntent({
-    kind: 'match',
-    req: { gameMode: 'classic', rounds: 4, ...geoCoords() },
-  }, { toast: '正在匹配 3 人牌桌…' });
+  beginIntent({ kind: 'match' }, { toast: '正在匹配 3 人牌桌…' });
 }
 
 // changeTable 场结束后换桌：匹配房会立即按原配置重新匹配。
@@ -803,14 +802,42 @@ function openSessionResultModal(result) {
   const completed = Number(result.completedRounds || 0);
   const total = Number(result.totalRounds || 0);
   const subtitle = `已完成 ${completed}/${total} 局${result.aborted ? '（本场中断）' : ''}`;
+  const isMatchRoom = !!S.room?.matchmaking;
   openModal(`<div class="modal-mask"><div class="modal">
     <h2>本场结算</h2>
     <div class="modal-sub">${esc(subtitle)}</div>
     ${sessionResultHtml(result)}
     <div class="modal-actions">
-      <button class="btn primary" data-close>返回准备</button>
+      ${isMatchRoom ? `<button class="btn primary" data-ready-next>继续游戏</button>
+        <button class="btn" data-change-table>换桌</button>
+        <button class="btn ghost" data-leave-room>退出</button>` :
+        '<button class="btn primary" data-close>返回准备</button>'}
     </div>
   </div></div>`);
+  if (isMatchRoom) {
+    const readyBtn = $('#modal-root [data-ready-next]');
+    if (readyBtn) {
+      readyBtn.addEventListener('click', () => {
+        closeModal();
+        const self = selfRoomPlayer();
+        if (self && !self.ready) sendOp(OP_READY, { ready: true });
+      });
+    }
+    const changeBtn = $('#modal-root [data-change-table]');
+    if (changeBtn) {
+      changeBtn.addEventListener('click', () => {
+        closeModal();
+        changeTable();
+      });
+    }
+    const leaveBtn = $('#modal-root [data-leave-room]');
+    if (leaveBtn) {
+      leaveBtn.addEventListener('click', () => {
+        closeModal();
+        leaveRoom();
+      });
+    }
+  }
   // 托管时无人点击「返回准备」：短暂展示后自动关闭，让自动准备继续，避免被场结算卡住。
   if (S.auto) {
     const opened = S.modal;
@@ -869,10 +896,30 @@ function dissolveRoom() {
 }
 
 function leaveRoom() {
+  // 匹配场允许行牌中退出：座位保留并由服务端普通托管代打，本场结束前重新匹配可回原座。
   if (inSession()) {
-    toast('牌局进行中不能退出房间，请发起解散投票', true);
+    if (!S.room?.matchmaking) {
+      toast('牌局进行中不能退出房间，请发起解散投票', true);
+      return;
+    }
+    openModal(`<div class="modal-mask"><div class="modal">
+      <h2>退出牌局？</h2>
+      <div class="modal-sub">退出后本局由托管代打，本场结束前重新匹配可回到原座位。</div>
+      <div class="modal-actions">
+        <button class="btn ghost" data-close>取消</button>
+        <button class="btn primary" data-leave-confirm>退出房间</button>
+      </div></div></div>`);
+    $('#modal-root [data-leave-confirm]').addEventListener('click', () => {
+      closeModal();
+      doLeaveRoom();
+    });
     return;
   }
+  doLeaveRoom();
+}
+
+// doLeaveRoom 通知服务端离房并回到大厅。
+function doLeaveRoom() {
   // 离开必须通知服务端并清空恢复信息，否则后续 RoomState / Welcome 会把玩家拉回房间。
   if (S.roomId) sendRoomCmd('leave', 'LeaveRoomRequest', { roomId: S.roomId });
   S.auto = false;
@@ -1985,7 +2032,8 @@ function renderRoom() {
   const session = inSession();
   const hasVote = !!S.room.dissolveVote;
   $('#btn-dissolve').classList.toggle('hidden', !isOwner || session || isMatchRoom);
-  $('#btn-leave').classList.toggle('hidden', session);
+  // 匹配场允许行牌中退出（托管保留座位），好友房仍只在准备阶段显示。
+  $('#btn-leave').classList.toggle('hidden', session && !isMatchRoom);
   $('#btn-vote-dissolve').classList.toggle('hidden', !session || hasVote || isMatchRoom);
   const canChangeTable = !!S.room.matchmaking && !session && Number(S.room.currentRound || 0) === 0;
   $('#btn-change-table').classList.toggle('hidden', !canChangeTable);
@@ -2026,7 +2074,9 @@ function renderPlayersPanel() {
     if (S.room.ownerId === p.userId) tags.push('<span class="tag owner">房主</span>');
     if (p.ready) tags.push('<span class="tag ready">已准备</span>');
     const offlineDeadline = Number(p.offlineDeadlineMs || 0);
-    if (p.trustee) {
+    if (p.left) {
+      tags.push('<span class="tag warn">已退出·托管</span>');
+    } else if (p.trustee) {
       tags.push('<span class="tag warn">托管中</span>');
     } else if (offlineDeadline > 0) {
       const offlineLabel = inSession() ? '托管' : '退出';
@@ -2111,9 +2161,11 @@ function cardEl(card, options = {}) {
   const corner = options.corner
     ? `<span class="card-corner ${options.cornerClass || ''}">${esc(options.corner)}</span>`
     : (options.quadPending ? '<span class="card-corner long">拢</span>' : '');
+  // 二维码：每局小一、大拾各一张带码，胡牌含带码牌 +2 番，牌面用左下角“码”标识。
+  const qr = card.qr ? '<span class="card-corner qr">码</span>' : '';
   // 牌面直接用数字本身区分大小写：小写 一~十，大写 壹~拾。
   const rankText = (suit === 2 ? RANKS_UPPER : RANKS)[Number(card.rank)] || card.rank;
-  return `<div class="${cls.join(' ')}" ${data}>${badge}${corner}<span class="card-rank">${rankText}</span></div>`;
+  return `<div class="${cls.join(' ')}" ${data}>${badge}${corner}${qr}<span class="card-rank">${rankText}</span></div>`;
 }
 
 // 手牌按点数分列：同点牌同列，小写在上、大写在下，便于辨认对子与坎。
@@ -2183,9 +2235,6 @@ function renderTable() {
   $('#last-discard').innerHTML = (g.lastDiscard || []).length
     ? (g.lastDiscard || []).map((c) => cardEl(c, { static: true })).join('')
     : '<span class="muted">--</span>';
-  $('#exposed-card').innerHTML = g.exposedWallCard
-    ? cardEl(g.exposedWallCard, { static: true })
-    : '<span class="muted">--</span>';
   $('#circle-card').innerHTML = g.circleCard
     ? cardEl(g.circleCard, { static: true })
     : '<span class="muted">--</span>';
@@ -2199,11 +2248,13 @@ function renderTable() {
   // 翻牌不再需要手动打出，轮到自己时直接选择手牌。
   const canDiscardHand = myTurn;
   const declareHint = g.phase === 'declaring'
-    ? ((g.selfQuadCards || []).length
-      ? `有 ${(g.selfQuadCards || []).length} 组垅待示众（庄家首牌前必须亮出）`
-      : (selfPlayer?.declareResponded ? '已表态，等待其他玩家…'
-        : (g.selfCanDeclareBao ? '已下叫，可选择爆牌（叫牌）' : '本局不满足爆牌条件')))
-    : '';
+    ? (g.selfCanSpecialWin
+      ? '满足摆牌条件（黑摆 / 三拢四坎），可选择摆牌直接结算'
+      : (g.selfCanDeclareBao ? '已下叫，可选择爆牌（叫牌）'
+        : (selfPlayer?.declareResponded ? '已表态，等待其他玩家…' : '等待开局声明…')))
+    : g.phase === 'dealer_bao'
+      ? (g.selfCanDeclareBao ? '首舍后已下叫，可补爆牌' : '等待庄家确认补爆牌…')
+      : '';
   $('#self-head').innerHTML = `
     <div>
       <span class="self-name">${esc(playerName(selfSeat))}</span>
@@ -2247,7 +2298,8 @@ function renderTable() {
 function renderOpponent(node, player) {
   if (!player) { node.innerHTML = ''; return; }
   const g = S.game;
-  const active = (g.phase === 'playing' || g.phase === 'claiming') && Number(g.currentSeat) === Number(player.seat);
+  const active = (g.phase === 'playing' || g.phase === 'claiming' || g.phase === 'dealer_bao')
+    && Number(g.currentSeat) === Number(player.seat);
   const tags = [];
   if (player.isDealer) tags.push('<span class="tag dealer">庄</span>');
   if (player.bao) tags.push('<span class="tag warn">爆</span>');
@@ -2321,19 +2373,22 @@ function renderActions() {
     }
   } else if (g.phase === 'declaring') {
     const selfPlayer = mergedPlayers(g).find((p) => Number(p.seat) === selfSeat);
-    const quads = g.selfQuadCards || [];
-    // 庄家首牌前所有起手垅必须示众；即使已放弃爆牌，仍可继续亮垅。
-    quads.forEach((card) => {
-      const recommended = isRec('declare_quad') && rec?.card && cardKey(rec.card) === cardKey(card);
-      buttons.push(`<button class="btn small${recommended ? ' recommended' : ''}" data-action="quad" data-suit="${Number(card.suit)}" data-rank="${Number(card.rank)}">拢 ${cardText(card)}${recommended ? '<span class="rec-badge">推荐</span>' : ''}</button>`);
-    });
-    if (g.selfCanSpecialWin) buttons.push(actionButton('起手胡', 'selfwin', 'primary', isRec('self_draw_win')));
-    if (selfPlayer?.declareResponded) {
-      if (quads.length) buttons.push(`<span class="turn-hint">还有 ${quads.length} 组垅待示众</span>`);
-      else buttons.push('<span class="muted">已表态，等待其他玩家…</span>');
-    } else {
-      if (g.selfCanDeclareBao) buttons.push(actionButton('爆牌（叫牌）', 'declarebao', 'primary', isRec('declare_bao')));
+    // 起手垅已由服务端自动示众，前端不再需要手动亮垅。
+    if (g.selfCanSpecialWin) {
+      buttons.push(actionButton('摆牌', 'selfwin', 'primary', isRec('self_draw_win')));
+      buttons.push(actionButton('过', 'pass', '', isRec('pass')));
+    } else if (g.selfCanDeclareBao) {
+      buttons.push(actionButton('爆牌（叫牌）', 'declarebao', 'primary', isRec('declare_bao')));
       buttons.push(actionButton('不爆', 'pass', '', isRec('pass')));
+    } else if (selfPlayer?.declareResponded) {
+      buttons.push('<span class="muted">已表态，等待其他玩家…</span>');
+    }
+  } else if (g.phase === 'dealer_bao') {
+    if (g.selfCanDeclareBao) {
+      buttons.push(actionButton('爆牌（叫牌）', 'declarebao', 'primary', isRec('declare_bao')));
+      buttons.push(actionButton('不爆', 'pass', '', isRec('pass')));
+    } else {
+      buttons.push('<span class="muted">等待庄家确认是否补爆牌…</span>');
     }
   } else if (g.phase === 'claiming' && opts) {
     if (opts.canHu) buttons.push(actionButton('胡', 'hu', 'primary', isRec('claim_hu')));
@@ -2390,11 +2445,16 @@ function renderReadyBar() {
   const self = selfRoomPlayer();
   const round = Number(S.room.currentRound || 0);
   const locationPending = Number(S.room.locationConfirmPending || 0) > 0;
-  $('#ready-text').textContent = locationPending
-    ? '检测到位置相近，确认后才能开局'
-    : (status === 'between_rounds'
-      ? `第 ${round} 局结束，所有人准备后开启第 ${round + 1} 局`
-      : (round === 0 ? '等待所有玩家准备开始本场' : '等待所有玩家准备'));
+  const waitDeadline = Number(S.room.waitDeadlineMs || 0);
+  if (waitDeadline > Date.now()) {
+    $('#ready-text').innerHTML = `本场已结束，可继续 / 换桌 / 退出（<span data-wait-deadline="${waitDeadline}">${fmtCountdown(waitDeadline - Date.now())}</span> 后房间回收）`;
+  } else {
+    $('#ready-text').textContent = locationPending
+      ? '检测到位置相近，确认后才能开局'
+      : (status === 'between_rounds'
+        ? `第 ${round} 局结束，所有人准备后开启第 ${round + 1} 局`
+        : (round === 0 ? '等待所有玩家准备开始本场' : '等待所有玩家准备'));
+  }
   $('#ready-players').innerHTML = players.map((p) =>
     `<span class="ready-chip ${p.ready ? 'ready' : ''}">${esc(p.nickname || p.username || '玩家')}${p.ready ? ' ✓' : ''}</span>`
   ).join('');
@@ -2532,6 +2592,12 @@ function updateDeadlines() {
       ? `掉线 ${fmtCountdown(remain)} 后${label}`
       : `掉线超时，即将${label}`;
   });
+  const waitNode = $('#ready-text [data-wait-deadline]');
+  if (waitNode) {
+    const waitDeadline = Number(waitNode.dataset.waitDeadline || 0);
+    const remain = waitDeadline - now;
+    waitNode.textContent = remain > 0 ? fmtCountdown(remain) : '0s';
+  }
   updateVoteButton(now);
   if (S.game) $('#center-meta').innerHTML = centerMetaHtml(now);
 }
@@ -2557,8 +2623,10 @@ function centerMetaHtml(now) {
   if (!g) return '';
   const turn = g.phase === 'declaring'
     ? '开局声明中'
-    : (g.phase === 'playing' || g.phase === 'claiming'
-      ? `当前：${esc(playerName(g.currentSeat))}` : '本局结束');
+    : g.phase === 'dealer_bao'
+      ? '庄家首舍后补爆确认'
+      : (g.phase === 'playing' || g.phase === 'claiming'
+        ? `当前：${esc(playerName(g.currentSeat))}` : '本局结束');
   const discardSeat = g.lastDiscardSeat != null && (g.lastDiscard || []).length
     ? `打牌：${esc(playerName(g.lastDiscardSeat))}` : '';
   return `<span>${turn}</span><span>${discardSeat}</span>${deadlineSpan(now)}`;
@@ -2567,11 +2635,12 @@ function centerMetaHtml(now) {
 // deadlineSpan 适配服务端新增的自由出牌超时：响应/行动共用 claim_deadline_ms。
 function deadlineSpan(now) {
   const g = S.game;
-  if (g?.phase === 'declaring') {
+  if (g?.phase === 'declaring' || g?.phase === 'dealer_bao') {
     const expire = Number(g.declareDeadlineMs || 0);
     if (!expire) return '';
+    const label = g.phase === 'dealer_bao' ? '补爆确认倒计时' : '开局声明倒计时';
     if (expire > now) {
-      return `<span class="countdown">开局声明倒计时 ${fmtCountdown(expire - now)} · 超时自动放弃并示众垅</span>`;
+      return `<span class="countdown">${label} ${fmtCountdown(expire - now)} · 超时按过</span>`;
     }
     return '<span class="countdown">等待超时自动处理…</span>';
   }
@@ -2812,19 +2881,22 @@ function autoAct() {
   if (hadKey) S.autoLoop = 0;
 
   if (g.phase === 'declaring') {
-    const pendingQuads = (g.selfQuadCards || []).length;
-    if (!pendingQuads && selfPlayer?.declareResponded) return;
+    if (!g.selfCanSpecialWin && !g.selfCanDeclareBao && selfPlayer?.declareResponded) return;
     setTimeout(() => {
       if (!S.auto || S.autoKey !== key) return;
-      // 先示众全部起手垅，再考虑起手胡/爆牌/放弃。
-      const quads = S.game?.selfQuadCards || [];
-      if (quads.length) {
-        const card = quads[0];
-        return sendOp(OP_QUAD, { card: { suit: Number(card.suit), rank: Number(card.rank) } });
-      }
+      // 起手垅已自动示众；托管优先摆牌，其次爆牌，否则按过。
       if (S.game?.selfCanSpecialWin) return sendOp(OP_SELF_WIN);
       if (sendRecommendedAction()) return;
       if (S.game?.selfCanDeclareBao) return sendOp(OP_DECLARE_BAO);
+      return sendOp(OP_PASS);
+    }, autoDelay());
+    return;
+  }
+  if (g.phase === 'dealer_bao') {
+    if (!g.selfCanDeclareBao) return;
+    setTimeout(() => {
+      if (!S.auto || S.autoKey !== key) return;
+      if (sendRecommendedAction()) return;
       return sendOp(OP_PASS);
     }, autoDelay());
     return;
@@ -2984,20 +3056,22 @@ function showResultModal(result) {
     pills.push(`<span class="score-pill">得分 <b>${result.points ?? 0}</b></span>`);
     if (result.tier) pills.push(`<span class="score-pill">台数 <b>${esc(result.tier)}</b></span>`);
     if (Number(result.redCount) > 0) pills.push(`<span class="score-pill">红牌 <b>${result.redCount}</b></span>`);
-    if (result.bottomCard && Number(result.bottomCard.rank) > 0) {
-      pills.push(`<span class="score-pill">底牌 <b>${cardText(result.bottomCard)}</b></span>`);
-    }
   }
   const tingSeats = (result.tingSeats || []).map((seat) => playerName(seat));
   pills.push(`<span class="score-pill">第 <b>${result.round ?? S.room?.currentRound ?? 0}</b> / ${S.room?.rounds ?? 1} 局</span>`);
   if (tingSeats.length) pills.push(`<span class="score-pill">查叫 <b>${esc(tingSeats.join('、'))}</b></span>`);
 
   const nextRound = Number(result.round || 0) + 1;
+  const isMatchRoom = !!S.room?.matchmaking;
+  const winLabel = result.special === 'black_opening'
+    ? '起手黑摆'
+    : (result.winType === 'self_draw' ? '自摸' : '点炮');
   const html = `<div class="modal-mask"><div class="modal wide">
     <h2>${title}</h2>
     <div class="modal-sub">${isDraw
       ? '本局荒庄，按查叫结算'
-      : `${esc(winnerName)} · ${result.winType === 'self_draw' ? '自摸' : '点炮'} · 胡数 ${result.huShu ?? 0} · 番数 ${result.fan ?? 0}${tingSeats.length ? ' · 含血战查叫' : ''}`}</div>
+      : `${esc(winnerName)} · ${winLabel}${tingSeats.length ? ' · 含血战查叫' : ''}`}</div>
+    ${isDraw ? '' : scoreFormulaHtml(result)}
     <div class="result-score">${pills.join('')}</div>
     ${patterns.length ? `<h3 class="result-section-title">名堂</h3>
       <div class="pattern-list">${patterns.map((p) => `<span class="pattern-tag">${esc(p)}</span>`).join('')}</div>` : ''}
@@ -3010,6 +3084,9 @@ function showResultModal(result) {
     <div class="modal-actions">
       <button class="btn" data-close>关闭</button>
       ${!roundEnd ? '<span class="muted">血战继续，等待其他玩家行牌</span>' :
+        isMatchRoom ? `<button class="btn primary" data-ready-next>继续游戏</button>
+          <button class="btn" data-change-table>换桌</button>
+          <button class="btn ghost" data-leave-room>退出</button>` :
         result.finalRound ? '<span class="muted">本场已结束，回到准备阶段后可开始下一场</span>' :
         `<button class="btn primary" data-ready-next>准备第 ${nextRound} 局</button>`}
     </div>
@@ -3025,10 +3102,61 @@ function showResultModal(result) {
       if (self && !self.ready) sendOp(OP_READY, { ready: true });
     });
   }
+  const changeBtn = $('#modal-root [data-change-table]');
+  if (changeBtn) {
+    changeBtn.addEventListener('click', () => {
+      closeModal();
+      changeTable();
+    });
+  }
+  const leaveBtn = $('#modal-root [data-leave-room]');
+  if (leaveBtn) {
+    leaveBtn.addEventListener('click', () => {
+      closeModal();
+      leaveRoom();
+    });
+  }
   if (S.auto) {
     const dwell = roundEnd ? 6000 : 1500;
     setTimeout(() => { if (S.modal === opened) closeModal(); }, dwell);
   }
+}
+
+// scoreFormulaHtml 拆分展示胡息与番数，并还原「底分 × 2^番 → 封顶」的乘法关系。
+function scoreFormulaHtml(result) {
+  if (!result) return '';
+  const rules = S.room?.rules || {};
+  const base = Number(rules.baseScore || 0);
+  const cap = Number(rules.scoreCap || 0);
+  const points = Number(result.points ?? 0);
+  // 黑摆是起手直接判定的固定分：只由封顶决定，不计胡息与番数。
+  if (result.special === 'black_opening') {
+    return `<div class="score-formula" style="margin:10px 0 4px;padding:10px 12px;border-radius:10px;background:rgba(255,255,255,.06);font-size:13px;line-height:1.8">黑摆固定分 <b>${points}</b> <span style="opacity:.55">·</span> 封顶 <b>${cap}</b> <span style="opacity:.55">·</span> 不计胡息与番数</div>`;
+  }
+  const hu = Number(result.huShu ?? 0);
+  const fan = Number(result.fan ?? 0);
+  let idx = -1;
+  if (hu >= 46) idx = 7;
+  else if (hu >= 41) idx = 6;
+  else if (hu >= 36) idx = 5;
+  else if (hu >= 31) idx = 4;
+  else if (hu >= 26) idx = 3;
+  else if (hu >= 21) idx = 2;
+  else if (hu >= 16) idx = 1;
+  else if (hu >= 10) idx = 0;
+  const eff = idx > 0 ? base + idx : base;
+  const raw = eff * Math.pow(2, fan);
+  const tierNames = ['小', '中', '大', '甲台', '双甲台', '三甲台', '四甲台', '五甲台'];
+  const tier = idx >= 0 ? tierNames[idx] : '';
+  const mult = fan > 0 ? `2<sup>${fan}</sup>` : '1';
+  const parts = [
+    `胡息 <b>${hu}</b>${tier ? `（${tier}）` : ''}`,
+    `番数 <b>${fan}</b>`,
+    `底分 <b>${eff}</b> × ${mult} = <b>${raw}</b>`,
+  ];
+  if (cap > 0 && raw > cap) parts.push(`封顶 <b>${cap}</b>`);
+  parts.push(`得分 <b>${points}</b>`);
+  return `<div class="score-formula" style="margin:10px 0 4px;padding:10px 12px;border-radius:10px;background:rgba(255,255,255,.06);font-size:13px;line-height:1.8">${parts.join(' <span style="opacity:.55">→</span> ')}</div>`;
 }
 
 // patternLabels 把结算里的名堂标识转成中文并按顺序去重；自摸等信息以胜负类型兜底。
@@ -3042,7 +3170,7 @@ function patternLabels(result) {
     }
   };
   for (const p of result.patterns || []) add(PATTERN_LABEL[p] || p);
-  if (result.winType === 'self_draw') add(PATTERN_LABEL.self_draw);
+  if (result.winType === 'self_draw' && result.special !== 'black_opening') add(PATTERN_LABEL.self_draw);
   if (result.qiaHu) add(PATTERN_LABEL.qia_hu);
   if (result.luanHu) add(PATTERN_LABEL.luan_hu);
   if (result.special) add(PATTERN_LABEL[result.special] || result.special);
@@ -3564,7 +3692,7 @@ async function showHistoryDetail(roundId) {
         <span class="score-pill">结果 <b>${resultText}</b></span>
         <span class="score-pill">庄家 <b>${Number(res.dealerSeat) + 1}</b> 号位</span>
         <span class="score-pill">胡数 <b>${res.huShu ?? 0}</b></span>
-        ${res.special ? `<span class="score-pill">特殊 <b>${esc(res.special)}</b></span>` : ''}
+        ${res.special ? `<span class="score-pill">特殊 <b>${esc(PATTERN_LABEL[res.special] || res.special)}</b></span>` : ''}
         ${res.baoType ? `<span class="score-pill">包赔 <b>${esc(res.baoType)}</b></span>` : ''}
       </div>
       <table class="table-simple">
