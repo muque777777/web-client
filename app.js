@@ -31,7 +31,7 @@ const TYPE_NAMES = [
   'ListRechargeOrdersRequest', 'ListRechargeOrdersResponse',
   'InventoryItem', 'ListInventoryRequest', 'ListInventoryResponse',
   'PurchaseItemRequest', 'PurchaseItemResponse',
-  'MatchRoomRequest', 'ChangeTableRequest', 'SetTrusteeRequest',
+  'MatchRoomRequest', 'ChangeTableRequest', 'SetTrusteeRequest', 'VoteKickRequest',
 ];
 
 const OP_READY = 1;
@@ -49,10 +49,15 @@ const OP_VOICE = 20;
 
 const RANKS = ['', '一', '二', '三', '四', '五', '六', '七', '八', '九', '十'];
 const RANKS_UPPER = ['', '壹', '贰', '叁', '肆', '伍', '陆', '柒', '捌', '玖', '拾'];
-const SPECIAL_PLAYS = [
-  [3, '三龙四坎'], [4, '归'], [5, '三招胡'], [6, '圈'], [7, '飞天'],
-  [8, '黑摆'], [9, '困归'], [10, '红底'], [11, '堂底归'], [12, '二维码'], [13, '血战'],
-  [14, '水上漂'], [15, '海底捞'], [16, '海底炮'],
+// 特殊玩法按地区区分：泸州与兴文可选项目不同，服务端会再次校验。
+const SPECIAL_PLAYS_LUZHOU = [
+  [3, '三拢四坎'], [4, '归'], [5, '三招胡'], [6, '圈'], [7, '空中飞'],
+  [8, '黑摆'], [9, '昆四番'], [10, '红底'], [11, '堂底归'],
+  [12, '二维码'], [13, '血战'],
+];
+const SPECIAL_PLAYS_XINGWEN = [
+  [4, '归'], [6, '圈'], [7, '空中飞／水上漂／海底捞／海底炮'],
+  [15, '整胡翻倍'], [16, '查叫'],
 ];
 const STATUS_LABEL = { waiting: '等待准备', playing: '行牌中', between_rounds: '局间准备', dissolved: '已解散' };
 const PHASE_LABEL = { declaring: '开局声明', dealer_bao: '首舍补爆', playing: '行牌', claiming: '响应中', finished: '本局结束' };
@@ -61,13 +66,14 @@ const ACTION_LABEL = {
   start: '开局', draw: '摸牌', discard: '打牌', keep: '过牌', quad: '招/垅',
   peng: '碰', zhao: '招', chi: '吃', pass: '过', hu: '胡牌', draw_result: '黄庄', bao: '爆牌',
 };
-const QIA_LUAN_LABEL = { 1: '恰2/乱2', 2: '恰5/乱6', 3: '恰8/乱8', 4: '恰8/乱10' };
+const QIA_LUAN_LABEL = { 1: '默认', 2: '恰五乱六', 3: '恰八乱八', 4: '恰八乱十' };
 const PATTERN_LABEL = {
   self_draw: '自摸', qia_hu: '恰胡', luan_hu: '乱胡', red_hu: '红胡', black_hu: '黑胡',
-  gui: '归', circle: '圈', air_fly: '飞天', black_opening: '黑摆',
-  three_long_four_kan: '三龙四坎', three_zhao: '三招胡', kun_hu: '坤胡', kun_gui: '困归',
-  red_bottom: '红底', red_bottom_follow: '红底跟', hall_bottom_gui: '堂底归', qr_code: '二维码',
-  bao_hu: '爆胡', sha_bao: '杀爆', ding_bao_hu: '顶爆胡',
+  gui: '归', circle: '圈', air_fly: '空中飞', black_opening: '黑摆',
+  three_long_four_kan: '三拢四坎', three_zhao: '三招胡', kun_hu: '昆胡',
+  red_bottom: '红底', hall_bottom_gui: '堂底归', qr_code: '二维码',
+  whole_hu_double: '整胡翻倍', bao_pai_1: '爆牌×1', bao_pai_2: '爆牌×2', bao_pai_3: '爆牌×3',
+  tian_hu: '天胡', di_hu: '地胡',
   water_drift: '水上漂', sea_bottom: '海底捞', sea_bottom_pao: '海底炮',
 };
 // 预设语音：编号必须与 service 端 internal/match/voice.go 保持一致，
@@ -110,6 +116,8 @@ const S = {
   sessionId: '',
   helloReady: false,
   pendingIntent: null,
+  // invite 记录当前邀请链接带来的房号与邀请人，成功发起进房后清空。
+  invite: null,
   ackTimer: null,
   heartbeatTimer: null,
   lastServerMs: 0,
@@ -124,7 +132,8 @@ const S = {
   // trusteeMode: '' | 'smart' | 'normal'，由服务端托管；auto 仅用于自动准备与结算弹窗。
   trusteeMode: '',
   autoKey: '',
-  autoReadyKey: '',
+  // autoReadyAt 是下一次允许自动准备的时间戳，用于限流与失败重试。
+  autoReadyAt: 0,
   logs: [],
   history: { cursor: '', items: [], loading: false, error: '', filters: { start: '', end: '', competitionId: '' } },
   competitions: [],
@@ -142,7 +151,10 @@ let protoRoot = null;
 let voiceAudio = null;
 const T = {};
 // proto 与 app.js 共用版本号：改协议后同时递增，避免浏览器命中旧缓存。
-const PROTO_VER = '30';
+const PROTO_VER = '34';
+// 与服务端 api.JoinSource 对齐：进房来源随 JoinRoomRequest 上报。
+const JOIN_SOURCE_ROOM_ID = 1;
+const JOIN_SOURCE_INVITE_LINK = 2;
 
 /* ============================== 工具 ============================== */
 
@@ -522,8 +534,8 @@ async function enterLobby() {
   $('#lobby-userid').textContent = S.session.userId;
   $('#lobby-avatar').textContent = (S.session.nickname || '我').slice(0, 1);
 
-  buildSpecialPlays();
-  syncRulesForm();
+  buildSpecialPlays(Number($('#create-region').value) || 1);
+  syncRulesForm(false);
   renderRecentRoom();
   loadLobbyStats();
   loadCompetitions();
@@ -555,28 +567,106 @@ function loadLobbyStats() {
     .catch((err) => console.warn('加载战绩失败', err));
 }
 
-function buildSpecialPlays() {
-  const box = $('#special-plays');
-  if (box.dataset.built === '1') return;
-  box.dataset.built = '1';
-  box.innerHTML = SPECIAL_PLAYS.map(([value, label]) =>
-    `<label class="switch"><input type="checkbox" data-special="${value}" checked><span>${label}</span></label>`
+function fillSelect(select, values, labels) {
+  const current = Number(select.value);
+  select.innerHTML = values.map((value, idx) =>
+    `<option value="${value}">${labels ? labels[idx] : value}</option>`
   ).join('');
+  select.value = values.includes(current) ? String(current) : String(values[0]);
 }
 
-// syncRulesForm 让建房规则表单联动：选择"不加底"时底分不可用，避免提交后被服务端拒绝。
-function syncRulesForm() {
+// updateBottomRevealField 控制“底牌翻开”选项：勾选红底或堂底归时显示。
+function updateBottomRevealField() {
+  const field = $('#field-bottom-reveal');
+  if (!field) return;
+  const reveal = $('#create-bottom-reveal');
+  const show = $$('#special-plays input[data-special]').some((x) =>
+    x.checked && (Number(x.dataset.special) === 10 || Number(x.dataset.special) === 11));
+  field.style.display = show ? '' : 'none';
+  if (!show) reveal.value = '1';
+}
+
+// buildSpecialPlays 按地区重建特殊玩法勾选项；切换地区时默认全部不勾。
+function buildSpecialPlays(region, reset) {
+  const box = $('#special-plays');
+  if (!box) return;
+  if (box.dataset.bound !== '1') {
+    box.dataset.bound = '1';
+    box.addEventListener('change', updateBottomRevealField);
+  }
+  if (box.dataset.built === String(region)) {
+    if (reset) $$('#special-plays input[data-special]').forEach((x) => { x.checked = false; });
+    updateBottomRevealField();
+    return;
+  }
+  box.dataset.built = String(region);
+  const plays = Number(region) === 2 ? SPECIAL_PLAYS_XINGWEN : SPECIAL_PLAYS_LUZHOU;
+  box.innerHTML = plays.map(([value, label]) =>
+    `<label class="switch"><input type="checkbox" data-special="${value}"><span>${label}</span></label>`
+  ).join('');
+  updateBottomRevealField();
+}
+
+// syncRulesForm 让建房规则表单随地区与底分模式联动；reset 为 true 时回到该地区最小档默认值。
+function syncRulesForm(reset) {
+  const region = $('#create-region');
   const mode = $('#create-base-mode');
   const score = $('#create-base-score');
-  if (!mode || !score) return;
-  if (mode.dataset.bound !== '1') {
-    mode.dataset.bound = '1';
-    mode.addEventListener('change', syncRulesForm);
+  const cap = $('#create-cap');
+  const hint = $('#base-score-hint');
+  if (!region || !mode || !score || !cap) return;
+  if (region.dataset.bound !== '1') {
+    region.dataset.bound = '1';
+    region.addEventListener('change', () => syncRulesForm(true));
+    mode.addEventListener('change', () => syncRulesForm(true));
+    score.addEventListener('change', () => {
+      if (Number(region.value) !== 2) return;
+      const idx = [2, 5, 10].indexOf(Number(score.value));
+      cap.value = String([80, 140, 400][idx] || 80);
+    });
   }
-  const noBase = Number(mode.value) === 2;
-  score.disabled = noBase;
-  const field = score.closest('.field');
-  if (field) field.classList.toggle('muted', noBase);
+  const isXingwen = Number(region.value) === 2;
+  const modeField = $('#field-base-mode');
+  const qiaField = $('#field-qia-luan');
+  if (modeField) modeField.style.display = isXingwen ? 'none' : '';
+  if (qiaField) qiaField.style.display = isXingwen ? 'none' : '';
+
+  if (isXingwen) {
+    mode.value = '2';
+    score.style.display = '';
+    score.disabled = false;
+    if (hint) hint.style.display = 'none';
+    fillSelect(score, [2, 5, 10], ['2/3/4', '5/6/7', '10/15/20']);
+    fillSelect(cap, [80, 140, 400]);
+    if (reset) {
+      score.value = '2';
+      cap.value = '80';
+      $('#create-qia-luan').value = '1';
+    }
+    const idx = [2, 5, 10].indexOf(Number(score.value));
+    cap.value = String([80, 140, 400][idx] || 80);
+    cap.disabled = true;
+  } else {
+    // 泸州底分阶梯由底分模式固定：不加底 10 段起 2、加底 10 段起 3，之后每 10 胡 +1。
+    const add = Number(mode.value) === 1;
+    const start = add ? 3 : 2;
+    const caps = add ? [48, 96, 128, 256] : [32, 64, 96, 128];
+    fillSelect(score, [start]);
+    score.value = String(start);
+    score.disabled = true;
+    score.style.display = 'none';
+    if (hint) {
+      hint.style.display = '';
+      hint.textContent = `10段${start} / 20段${start + 1} / 30段${start + 2}…`;
+    }
+    fillSelect(cap, caps);
+    if (reset) {
+      cap.value = String(caps[0]);
+      $('#create-qia-luan').value = '1';
+    }
+    cap.disabled = false;
+  }
+  buildSpecialPlays(Number(region.value) || 1, !!reset);
 }
 
 // requestGeoLocation 在登录后尽量获取一次定位并缓存；浏览器拒绝授权或超时时静默跳过。
@@ -612,16 +702,23 @@ function renderRecentRoom() {
 }
 
 function readRulesForm() {
-  const baseMode = Number($('#create-base-mode').value);
+  const region = Number($('#create-region').value) || 1;
+  const baseMode = region === 2 ? 2 : Number($('#create-base-mode').value);
+  const specialPlays = $$('#special-plays input[data-special]').filter((x) => x.checked).map((x) => Number(x.dataset.special));
+  const hasBottom = specialPlays.includes(10) || specialPlays.includes(11);
   return {
+    region,
     maxPlayers: 3,
     baseMode,
-    baseScore: Number($('#create-base-score').value),
+    // 泸州底分阶梯起始值由模式固定（不加底 2、加底 3），不读取下拉框。
+    baseScore: region === 2 ? Number($('#create-base-score').value) : (baseMode === 1 ? 3 : 2),
     scoreCap: Number($('#create-cap').value),
-    qiaLuanMode: Number($('#create-qia-luan').value),
+    qiaLuanMode: region === 2 ? 1 : Number($('#create-qia-luan').value),
     selfDrawDouble: $('#create-self-draw').checked,
     discardPayAll: $('#create-pay-all').checked,
-    specialPlays: $$('#special-plays input[data-special]').filter((x) => x.checked).map((x) => Number(x.dataset.special)),
+    // 红底与堂底归共用翻开时机：开局翻 1、结束翻 2。
+    bottomReveal: hasBottom ? Number($('#create-bottom-reveal').value) : 0,
+    specialPlays,
   };
 }
 
@@ -707,12 +804,49 @@ async function createRoom() {
   }, { toast: '正在创建房间…' });
 }
 
+// parseInviteLink 解析 ?room=123456&inviter=昵称 形式的邀请链接，预填房号并记录邀请人。
+function parseInviteLink() {
+  const params = new URLSearchParams(location.search || '');
+  const roomId = (params.get('room') || '').trim();
+  if (!/^\d{6}$/.test(roomId)) return;
+  const inviter = (params.get('inviter') || '').trim().slice(0, 32);
+  S.invite = { roomId, inviter };
+  const input = $('#join-code');
+  if (input) input.value = roomId;
+  toast(inviter ? `${inviter} 邀请你加入房间 ${roomId}` : `邀请你加入房间 ${roomId}`);
+}
+
 async function joinRoom() {
   if ($('#btn-join') && $('#btn-join').disabled) return;
   const code = $('#join-code').value.trim();
   if (!/^\d{6}$/.test(code)) return toast('请输入 6 位数字房间号', true);
+  const invite = S.invite && S.invite.roomId === code ? S.invite : null;
   markPending('#btn-join');
-  beginIntent({ kind: 'join', roomId: code, ...geoCoords() }, { toast: `正在加入房间 ${code}…` });
+  beginIntent({
+    kind: 'join',
+    roomId: code,
+    joinSource: invite ? JOIN_SOURCE_INVITE_LINK : JOIN_SOURCE_ROOM_ID,
+    inviterNickname: invite ? invite.inviter : '',
+    ...geoCoords(),
+  }, { toast: `正在加入房间 ${code}…` });
+}
+
+// inviteRoom 复制带房号与当前昵称的邀请链接，好友通过链接进房会被标记为邀请加入。
+async function inviteRoom() {
+  if (!S.roomId) return toast('请先进入房间', true);
+  const url = new URL(location.href);
+  url.search = '';
+  url.hash = '';
+  url.searchParams.set('room', String(S.roomId));
+  const nickname = S.session?.nickname || '';
+  if (nickname) url.searchParams.set('inviter', nickname);
+  const link = url.toString();
+  try {
+    await navigator.clipboard.writeText(link);
+    toast('邀请链接已复制，发给好友即可进房');
+  } catch (err) {
+    toast(`邀请链接：${link}`);
+  }
 }
 
 // matchRoom 进入 3 人匹配池：一场固定 1 局，参数全部由服务端设置。
@@ -875,6 +1009,51 @@ function voteDissolve(agree) {
   });
 }
 
+// openKickVotePicker 选择踢人目标：不能选自己或房主。
+function openKickVotePicker() {
+  if (!S.room || S.room.status !== 'waiting') return;
+  const targets = (S.room.players || [])
+    .filter((p) => p.userId !== S.session?.userId && p.userId !== S.room.ownerId)
+    .sort((a, b) => Number(a.seat) - Number(b.seat));
+  if (!targets.length) {
+    toast('没有可踢出的玩家（房主不能被踢出）', true);
+    return;
+  }
+  const rows = targets.map((p) => `<button class="btn ghost" data-kick-target="${esc(p.userId)}">${esc(p.nickname || p.username || '玩家')}（座位 ${Number(p.seat) + 1}）</button>`).join('');
+  openModal(`<div class="modal-mask"><div class="modal">
+    <h2>投票踢人</h2>
+    <div class="modal-sub">需除目标外所有成员同意；被踢出的玩家在本房间解散前无法再次加入。</div>
+    <div class="modal-actions">${rows}</div>
+    <div class="modal-actions"><button class="btn ghost" data-close>取消</button></div>
+  </div></div>`);
+  $$('#modal-root [data-kick-target]').forEach((node) => node.addEventListener('click', () => {
+    const targetUserId = node.getAttribute('data-kick-target');
+    closeModal();
+    sendRoomCmd('voteKick', 'VoteKickRequest', { roomId: S.roomId, targetUserId, agree: true });
+  }));
+}
+
+// voteKick 参与进行中的踢人投票；目标以服务端当前投票为准，故传空。
+function voteKick(agree) {
+  if (!S.roomId) return;
+  sendRoomCmd('voteKick', 'VoteKickRequest', { roomId: S.roomId, targetUserId: '', agree: !!agree });
+}
+
+// onKickVoteResult 处理一轮踢人投票结束：通过后目标会收到 kicked 的 RoomClosed。
+function onKickVoteResult(result) {
+  if (!result) return;
+  const target = seatName(result.targetSeat);
+  if (result.passed) {
+    toast(`${target} 已被请出房间`);
+    log(`踢人投票通过，${target} 已离开房间`);
+    return;
+  }
+  const rejector = Number(result.rejectorSeat) >= 0 ? seatName(result.rejectorSeat) : '有玩家';
+  toast(`${rejector} 拒绝了踢出 ${target} 的投票`, true);
+  log(`踢人投票被 ${rejector} 拒绝`);
+  renderRoom();
+}
+
 // inSession 表示一场牌局已开打（行牌或局间）：禁止自由退出与房主单方解散，只能投票。
 function inSession() {
   return S.room?.status === 'playing' || S.room?.status === 'between_rounds';
@@ -947,7 +1126,7 @@ function clearRoomState() {
   S.auto = false;
   S.trusteeMode = '';
   S.autoKey = '';
-  S.autoReadyKey = '';
+  S.autoReadyAt = 0;
   setStored('roomId', null);
   setStored('resumeToken', null);
   setStored('epoch', null);
@@ -1646,7 +1825,14 @@ function onSocketReady() {
       sendRoomCmd('create', 'CreateRoomRequest', intent.req);
     } else if (intent.kind === 'join') {
       const geo = Number.isFinite(intent.lat) ? { lat: intent.lat, lng: intent.lng } : geoCoords();
-      sendRoomCmd('join', 'JoinRoomRequest', { roomId: intent.roomId, ...geo });
+      const invite = S.invite && S.invite.roomId === intent.roomId ? S.invite : null;
+      sendRoomCmd('join', 'JoinRoomRequest', {
+        roomId: intent.roomId,
+        ...geo,
+        joinSource: intent.joinSource || (invite ? JOIN_SOURCE_INVITE_LINK : JOIN_SOURCE_ROOM_ID),
+        inviterNickname: intent.inviterNickname || (invite ? invite.inviter : ''),
+      });
+      S.invite = null;
     } else if (intent.kind === 'match') {
       sendRoomCmd('match', 'MatchRoomRequest', intent.req || {});
     } else if (intent.kind === 'resume') {
@@ -1760,6 +1946,9 @@ function handleRoomEvent(ev) {
     case 'voteResult':
       onVoteResult(ev.voteResult);
       break;
+    case 'kickVoteResult':
+      onKickVoteResult(ev.kickVoteResult);
+      break;
     default:
       break;
   }
@@ -1772,6 +1961,7 @@ const ROOM_CLOSED_REASON = {
   owner_offline: '房主掉线超时，房间已解散',
   timeout: '房间长时间无行动，已自动解散',
   banned: '有玩家因账号封禁，牌局已结束',
+  kicked: '你已被请出房间',
 };
 
 function onRoomClosed(closed) {
@@ -1923,7 +2113,7 @@ function onGameStart(event) {
   S.game = null;
   S.lastResult = null;
   S.selectedCard = null;
-  S.autoReadyKey = '';
+  S.autoReadyAt = 0;
   S.autoKey = '';
   S.autoLoop = 0;
   log(`第 ${event.currentRound} 局开始`);
@@ -2031,6 +2221,9 @@ function renderRoom() {
   const isOwner = !isMatchRoom && self && S.room.ownerId === S.session.userId;
   const session = inSession();
   const hasVote = !!S.room.dissolveVote;
+  const canVoteKick = !!S.room.status && S.room.status === 'waiting' && !isMatchRoom && !S.room.training
+    && !S.room.kickVote && (S.room.players || []).length >= 3 && !!self;
+  $('#btn-vote-kick').classList.toggle('hidden', !canVoteKick);
   $('#btn-dissolve').classList.toggle('hidden', !isOwner || session || isMatchRoom);
   // 匹配场允许行牌中退出（托管保留座位），好友房仍只在准备阶段显示。
   $('#btn-leave').classList.toggle('hidden', session && !isMatchRoom);
@@ -2072,6 +2265,10 @@ function renderPlayersPanel() {
     const self = p.userId === S.session?.userId;
     const tags = [];
     if (S.room.ownerId === p.userId) tags.push('<span class="tag owner">房主</span>');
+    if (Number(p.joinSource) === JOIN_SOURCE_INVITE_LINK) {
+      const inviter = String(p.inviterNickname || '').trim();
+      tags.push(`<span class="tag invite">邀请${inviter ? '·' + esc(inviter) : ''}</span>`);
+    }
     if (p.ready) tags.push('<span class="tag ready">已准备</span>');
     const offlineDeadline = Number(p.offlineDeadlineMs || 0);
     if (p.left) {
@@ -2113,13 +2310,27 @@ function renderTotalDeltas() {
 function rulesText(rules) {
   if (!rules) return '<div class="muted">默认规则</div>';
   const parts = [];
-  parts.push(`底分 <b>${rules.baseScore || 0}</b>（${Number(rules.baseMode) === 2 ? '不加底' : '加底'}）`);
+  const xingwen = Number(rules.region) === 2;
+  parts.push(`地区 <b>${xingwen ? '兴文大贰' : '泸州大贰'}</b>`);
+  if (xingwen) {
+    const labels = { 2: '2/3/4', 5: '5/6/7', 10: '10/15/20' };
+    parts.push(`底分方案 <b>${labels[Number(rules.baseScore)] || rules.baseScore || 0}</b>`);
+  } else {
+    const add = Number(rules.baseMode) === 1;
+    const start = add ? 3 : 2;
+    parts.push(`底分 <b>${add ? '加底' : '不加底'}</b>（10段${start} / 20段${start + 1} / 30段${start + 2}…）`);
+  }
   parts.push(`封顶 <b>${rules.scoreCap || 0}</b>`);
-  parts.push(`恰乱 <b>${QIA_LUAN_LABEL[Number(rules.qiaLuanMode)] || '默认'}</b>`);
+  if (!xingwen) parts.push(`恰乱 <b>${QIA_LUAN_LABEL[Number(rules.qiaLuanMode)] || '默认'}</b>`);
   if (rules.selfDrawDouble) parts.push('自摸翻倍');
   if (rules.discardPayAll) parts.push('放炮包赔');
-  const specials = (rules.specialPlays || []).map((v) => (SPECIAL_PLAYS.find(([x]) => Number(x) === Number(v)) || [0, ''])[1]).filter(Boolean);
+  const playList = xingwen ? SPECIAL_PLAYS_XINGWEN : SPECIAL_PLAYS_LUZHOU;
+  const specialValues = (rules.specialPlays || []).map((v) => Number(v));
+  const specials = specialValues.map((v) => (playList.find(([x]) => Number(x) === v) || [0, ''])[1]).filter(Boolean);
   if (specials.length) parts.push('特殊：' + specials.join('、'));
+  if (!xingwen && (specialValues.includes(10) || specialValues.includes(11))) {
+    parts.push(`底牌 <b>${Number(rules.bottomReveal) === 2 ? '结束翻' : '开局翻'}</b>`);
+  }
   return parts.map((x) => `<div>${x}</div>`).join('');
 }
 
@@ -2134,12 +2345,65 @@ function renderLog() {
     || '<div class="muted">暂无动态</div>';
 }
 
-function meldEl(meld) {
+// sourceCardIndex 返回来源牌在副露中的下标：碰/吃固定最后一张（2），招固定最后一张（3）；
+// 比牌、坎、垅等无来源组合返回 -1。该顺序由服务端组装组合时保证。
+function sourceCardIndex(kind, fromSeat, count) {
+  if (fromSeat < 0) return -1;
+  if (kind === 1 || kind === 5) return count === 3 ? 2 : -1; // 碰 / 吃
+  if (kind === 3) return count === 4 ? 3 : -1; // 招
+  return -1;
+}
+
+// meldSourceDir 按牌桌固定布局（自己底部、下家左侧、上家右侧）计算来源箭头朝向。
+function meldSourceDir(ownerSeat, sourceSeat, selfSeat) {
+  if (sourceSeat < 0 || sourceSeat === ownerSeat) return '';
+  if (ownerSeat === selfSeat) {
+    return (sourceSeat - selfSeat + 3) % 3 === 1 ? 'left' : 'right';
+  }
+  if (sourceSeat === selfSeat) {
+    return (ownerSeat - selfSeat + 3) % 3 === 1 ? 'down-right' : 'down-left';
+  }
+  // 两个对手之间：左家副露看右家朝右，右家副露看左家朝左。
+  return (ownerSeat - selfSeat + 3) % 3 === 1 ? 'right' : 'left';
+}
+
+// meldEl 渲染一组副露；有来源时把来源牌排在最前，并在牌下方用箭头指向出牌者。
+// options.ownerSeat/selfSeat 用于计算箭头方向；textSource 用于无空间方位时（结算弹窗）改用文字来源。
+function meldEl(meld, options = {}) {
   const kind = Number(meld.kind);
+  const fromSeat = Number(meld.fromSeat);
+  const ownerSeat = Number(options.ownerSeat);
+  const selfSeat = Number(options.selfSeat);
   // 比牌整列是独立吃列且无来源座位，展示为「比」。
-  const label = kind === 5 && Number(meld.fromSeat) === -1 ? '比' : (MELD_LABEL[kind] || '?');
-  const cards = (meld.cards || []).map((c) => cardEl(c, { small: true, static: true })).join('');
-  return `<div class="meld"><span class="meld-label">${label}</span>${cards}</div>`;
+  const label = kind === 5 && fromSeat === -1 ? '比' : (MELD_LABEL[kind] || '?');
+  const cards = meld.cards || [];
+  const srcIndex = sourceCardIndex(kind, fromSeat, cards.length);
+  // 翻牌自吃/自碰/自招：来源就是自己，画箭头没有意义，用「翻」角标标识。
+  const selfFlip = srcIndex >= 0 && fromSeat === ownerSeat;
+  // 结算弹窗没有桌面方位，统一用文字标注，不画方向箭头。
+  const dir = srcIndex >= 0 && !selfFlip && !options.textSource
+    ? meldSourceDir(ownerSeat, fromSeat, selfSeat) : '';
+  // 来源牌排在最前，其余牌保持原顺序。
+  const order = srcIndex >= 0
+    ? [srcIndex, ...cards.map((_, i) => i).filter((i) => i !== srcIndex)]
+    : cards.map((_, i) => i);
+  const html = order.map((i) => {
+    if (i !== srcIndex) return cardEl(cards[i], { small: true, static: true });
+    const cardOptions = { small: true, static: true };
+    if (selfFlip) {
+      cardOptions.corner = '翻';
+      cardOptions.cornerClass = 'flip';
+    }
+    const arrow = dir ? `<span class="src-arrow" data-dir="${dir}" aria-hidden="true"></span>` : '';
+    const title = selfFlip ? '翻牌自取' : `来源：${playerName(fromSeat)}`;
+    return `<span class="meld-src" title="${esc(title)}">${cardEl(cards[i], cardOptions)}${arrow}</span>`;
+  }).join('');
+  // 结算弹窗没有桌面方位，改用文字标注来源。
+  const note = options.textSource && srcIndex >= 0
+    ? `<span class="meld-src-tag">${selfFlip ? '翻牌' : '来源 ' + esc(playerName(fromSeat))}</span>`
+    : '';
+  const hasSource = !!dir;
+  return `<div class="meld${hasSource ? ' has-src' : ''}"><span class="meld-label">${label}</span>${html}${note}</div>`;
 }
 
 function cardEl(card, options = {}) {
@@ -2238,6 +2502,12 @@ function renderTable() {
   $('#circle-card').innerHTML = g.circleCard
     ? cardEl(g.circleCard, { static: true })
     : '<span class="muted">--</span>';
+  const bottomBox = $('#bottom-card');
+  if (bottomBox) {
+    bottomBox.innerHTML = g.bottomCard
+      ? cardEl(g.bottomCard, { static: true })
+      : '<span class="muted">--</span>';
+  }
   $('#center-meta').innerHTML = centerMetaHtml(Date.now());
 
   const selfPlayer = players.find((p) => Number(p.seat) === selfSeat);
@@ -2265,7 +2535,8 @@ function renderTable() {
       <span class="hand-count">手牌 ${(g.selfHand || []).length} 张 · 翻牌 ${exposedDraws.length} 张 · 累计 ${fmtDelta(totalDelta(selfSeat))}</span>
     </div>
     <div class="turn-hint">${declareHint || (myTurn ? (S.auto ? '托管中，自动出牌' : '轮到你打牌（超时自动出牌）') : '')}</div>`;
-  $('#self-melds').innerHTML = (selfPlayer?.melds || []).map(meldEl).join('');
+  $('#self-melds').innerHTML = (selfPlayer?.melds || [])
+    .map((m) => meldEl(m, { ownerSeat: selfSeat, selfSeat })).join('');
   // 翻牌与打牌按顺序合并展示，用「翻」「打」角标区分。
   $('#self-river').innerHTML = riverEls(selfPlayer, '牌河');
 
@@ -2310,7 +2581,7 @@ function renderOpponent(node, player) {
       <span class="muted">${fmtDelta(totalDelta(player.seat))}</span>
     </div>
     <div class="op-sub">手牌 ${player.handCount ?? 0} 张 ${tags.join('')}</div>
-    <div class="melds">${(player.melds || []).map(meldEl).join('')}</div>
+    <div class="melds">${(player.melds || []).map((m) => meldEl(m, { ownerSeat: Number(player.seat), selfSeat: Number(g.selfSeat) })).join('')}</div>
     <div class="discards">${riverEls(player, '牌河')}</div>
   </div>`;
 }
@@ -2493,9 +2764,14 @@ function voteStandingsText() {
 function renderVoteBar() {
   const bar = $('#vote-bar');
   if (!bar) return;
+  const kick = S.room?.kickVote;
   const vote = S.room?.dissolveVote;
   const session = inSession();
-  bar.classList.toggle('hidden', !(session && vote));
+  bar.classList.toggle('hidden', !(kick || (session && vote)));
+  if (kick) {
+    renderKickVoteBar(kick);
+    return;
+  }
   if (!session || !vote) return;
   const self = selfRoomPlayer();
   const agree = (vote.agreeSeats || []).map(seatName);
@@ -2515,6 +2791,35 @@ function renderVoteBar() {
     actions.querySelector('[data-vote-reject]').addEventListener('click', () => voteDissolve(false));
   } else {
     actions.innerHTML = '<span class="muted">你已同意，等待其他在线玩家…</span>';
+  }
+}
+
+// renderKickVoteBar 渲染等待阶段的踢人投票面板；目标只能等待，不能投票。
+function renderKickVoteBar(vote) {
+  const self = selfRoomPlayer();
+  const targetID = vote.targetUserId;
+  const isTarget = !!(self && self.userId === targetID);
+  const agree = (vote.agreeSeats || []).map(seatName);
+  const pending = (vote.pendingSeats || []).map(seatName);
+  $('#vote-summary').innerHTML =
+    `<div><b>踢人投票</b>：由 ${esc(seatName(vote.initiatorSeat))} 发起，将 ${esc(seatName(vote.targetSeat))} 请出房间</div>
+     <div>需除目标外所有成员同意</div>
+     <div>已同意：${agree.length ? agree.map((n) => esc(n)).join('、') : '—'}</div>
+     <div>待表决：${pending.length ? pending.map((n) => esc(n)).join('、') : '—'}</div>`;
+  const actions = $('#vote-actions');
+  if (isTarget) {
+    actions.innerHTML = '<span class="muted">你正在被投票请出房间，等待其他成员表决…</span>';
+    return;
+  }
+  const selfSeat = self ? Number(self.seat) : -1;
+  const canVote = selfSeat >= 0
+    && (vote.pendingSeats || []).some((s) => Number(s) === selfSeat);
+  if (canVote) {
+    actions.innerHTML = '<button class="btn primary" data-kick-agree>同意踢出</button><button class="btn ghost" data-kick-reject>拒绝</button>';
+    actions.querySelector('[data-kick-agree]').addEventListener('click', () => voteKick(true));
+    actions.querySelector('[data-kick-reject]').addEventListener('click', () => voteKick(false));
+  } else {
+    actions.innerHTML = '<span class="muted">你已同意，等待其他成员表决…</span>';
   }
 }
 
@@ -2575,6 +2880,8 @@ function syncLocationConfirmUI() {
 
 function updateDeadlines() {
   const now = Date.now();
+  // 托管自动准备兜底：房间事件稀疏或首次发送失败时，也按节流周期重试。
+  if (S.auto) maybeAutoReady();
   const roomDeadline = Number(S.room?.actionDeadlineAt || 0) * 1000;
   const roomNode = $('#room-deadline');
   if (roomDeadline > now) {
@@ -2632,15 +2939,42 @@ function centerMetaHtml(now) {
   return `<span>${turn}</span><span>${discardSeat}</span>${deadlineSpan(now)}`;
 }
 
+// waitingNames 返回当前表态窗口仍在等待的玩家名称；excludeSelf 用于避免把本人显示成“等待对象”。
+function waitingNames(excludeSelf) {
+  const g = S.game;
+  if (!g) return '';
+  const selfSeat = Number(g.selfSeat);
+  return (g.players || [])
+    .filter((p) => !p.declareResponded && !(excludeSelf && Number(p.seat) === selfSeat))
+    .map((p) => playerName(p.seat))
+    .join('、');
+}
+
+// selfWaiting 判断本人当前是否仍需要表态。
+function selfWaiting() {
+  const g = S.game;
+  if (!g) return false;
+  const self = (g.players || []).find((p) => Number(p.seat) === Number(g.selfSeat));
+  return !!self && !self.declareResponded;
+}
+
+// countdownClass 让剩余 5 秒内的倒计时高亮。
+function countdownClass(remain) {
+  return remain <= 5000 ? 'countdown urgent' : 'countdown';
+}
+
 // deadlineSpan 适配服务端新增的自由出牌超时：响应/行动共用 claim_deadline_ms。
 function deadlineSpan(now) {
   const g = S.game;
   if (g?.phase === 'declaring' || g?.phase === 'dealer_bao') {
     const expire = Number(g.declareDeadlineMs || 0);
     if (!expire) return '';
-    const label = g.phase === 'dealer_bao' ? '补爆确认倒计时' : '开局声明倒计时';
+    const who = waitingNames(true);
+    const label = selfWaiting()
+      ? '轮到你表态'
+      : (who ? `等待 ${who}` : (g.phase === 'dealer_bao' ? '补爆确认倒计时' : '开局声明倒计时'));
     if (expire > now) {
-      return `<span class="countdown">${label} ${fmtCountdown(expire - now)} · 超时按过</span>`;
+      return `<span class="${countdownClass(expire - now)}">${label}（剩余 ${fmtCountdown(expire - now)}）· 超时按过</span>`;
     }
     return '<span class="countdown">等待超时自动处理…</span>';
   }
@@ -2648,8 +2982,12 @@ function deadlineSpan(now) {
   if (!deadline || (g.phase !== 'claiming' && g.phase !== 'playing')) return '';
   const selfTurn = g.phase === 'playing' && Number(g.currentSeat) === Number(g.selfSeat);
   if (deadline > now) {
-    const label = g.phase === 'claiming' ? '响应倒计时' : '行动倒计时';
-    return `<span class="countdown">${label} ${fmtCountdown(deadline - now)}${selfTurn ? ' · 超时自动出牌' : ''}</span>`;
+    let label = '行动倒计时';
+    if (g.phase === 'claiming') {
+      const who = waitingNames(true);
+      label = selfWaiting() ? '轮到你响应' : (who ? `等待 ${who}` : '等待响应');
+    }
+    return `<span class="${countdownClass(deadline - now)}">${label}（剩余 ${fmtCountdown(deadline - now)}）${selfTurn ? ' · 超时自动出牌' : ''}</span>`;
   }
   return '<span class="countdown">等待超时自动处理…</span>';
 }
@@ -2680,7 +3018,7 @@ function toggleReady() {
   const self = selfRoomPlayer();
   if (!self) return;
   if ($('#btn-ready') && $('#btn-ready').disabled) return;
-  setStored('autoReadyKey', null);
+  S.autoReadyAt = 0;
   markPending('#btn-ready', 6000);
   sendOp(OP_READY, { ready: !self.ready });
 }
@@ -2789,14 +3127,15 @@ function maybeAutoReady() {
   if (status !== 'waiting' && status !== 'between_rounds') return;
   const self = selfRoomPlayer();
   if (!self || self.ready) return;
-  const key = `${status}-${S.room.currentRound}-${S.room.players.length}`;
-  if (S.autoReadyKey === key) return;
-  S.autoReadyKey = key;
+  // ready=true 幂等：网络/状态同步导致失败时，每 2 秒重试一次。
+  const now = Date.now();
+  if (now < (Number(S.autoReadyAt) || 0)) return;
+  S.autoReadyAt = now + 2000;
   setTimeout(() => {
     if (!S.auto) return;
     const current = selfRoomPlayer();
     if (current && !current.ready && (S.room?.status === 'waiting' || S.room?.status === 'between_rounds')) {
-      sendOp(OP_READY, { ready: true });
+      if (!sendOp(OP_READY, { ready: true })) S.autoReadyAt = 0;
     }
   }, 700);
 }
@@ -2992,13 +3331,16 @@ function closeModal() {
 }
 
 // 结算页展示单个玩家的手牌、副露（吃/碰/坎/招/垅/比）与翻牌。
+// 结算弹窗没有桌面方位，来源改用文字标注而不是箭头。
 function resultHandHTML(player) {
   const seat = Number(player.seat);
   const handHtml = (player.hand || []).length
     ? handColumnsHTML(sortCards(player.hand), (c) => cardEl(c, { static: true, small: true }))
     : '<span class="muted">无</span>';
   const meldHtml = (player.melds || []).length
-    ? player.melds.map(meldEl).join('')
+    ? player.melds.map((m) => meldEl(m, {
+      ownerSeat: seat, selfSeat: Number(S.game?.selfSeat), textSource: true,
+    })).join('')
     : '<span class="muted">无</span>';
   const drawHtml = (player.exposedDraws || []).length
     ? player.exposedDraws.map((c) => cardEl(c, { static: true, small: true })).join('')
@@ -3054,7 +3396,7 @@ function showResultModal(result) {
   const pills = [];
   if (!isDraw) {
     pills.push(`<span class="score-pill">得分 <b>${result.points ?? 0}</b></span>`);
-    if (result.tier) pills.push(`<span class="score-pill">台数 <b>${esc(result.tier)}</b></span>`);
+    if (result.tier) pills.push(`<span class="score-pill">档位 <b>${esc(result.tier)}</b></span>`);
     if (Number(result.redCount) > 0) pills.push(`<span class="score-pill">红牌 <b>${result.redCount}</b></span>`);
   }
   const tingSeats = (result.tingSeats || []).map((seat) => playerName(seat));
@@ -3069,7 +3411,7 @@ function showResultModal(result) {
   const html = `<div class="modal-mask"><div class="modal wide">
     <h2>${title}</h2>
     <div class="modal-sub">${isDraw
-      ? '本局荒庄，按查叫结算'
+      ? (tingSeats.length ? '本局荒庄，按查叫结算' : '本局荒庄')
       : `${esc(winnerName)} · ${winLabel}${tingSeats.length ? ' · 含血战查叫' : ''}`}</div>
     ${isDraw ? '' : scoreFormulaHtml(result)}
     <div class="result-score">${pills.join('')}</div>
@@ -3122,41 +3464,60 @@ function showResultModal(result) {
   }
 }
 
-// scoreFormulaHtml 拆分展示胡息与番数，并还原「底分 × 2^番 → 封顶」的乘法关系。
+// scoreFormulaHtml 拆分展示胡息与总倍数，并还原「底分 × 总倍数 → 封顶」的乘法关系。
 function scoreFormulaHtml(result) {
   if (!result) return '';
   const rules = S.room?.rules || {};
   const base = Number(rules.baseScore || 0);
   const cap = Number(rules.scoreCap || 0);
   const points = Number(result.points ?? 0);
-  // 黑摆是起手直接判定的固定分：只由封顶决定，不计胡息与番数。
+  // 黑摆是起手直接判定的固定分：只由封顶决定，不计胡息与倍数。
   if (result.special === 'black_opening') {
-    return `<div class="score-formula" style="margin:10px 0 4px;padding:10px 12px;border-radius:10px;background:rgba(255,255,255,.06);font-size:13px;line-height:1.8">黑摆固定分 <b>${points}</b> <span style="opacity:.55">·</span> 封顶 <b>${cap}</b> <span style="opacity:.55">·</span> 不计胡息与番数</div>`;
+    return `<div class="score-formula" style="margin:10px 0 4px;padding:10px 12px;border-radius:10px;background:rgba(255,255,255,.06);font-size:13px;line-height:1.8">黑摆固定分 <b>${points}</b> <span style="opacity:.55">·</span> 封顶 <b>${cap}</b> <span style="opacity:.55">·</span> 不计胡息与倍数</div>`;
   }
   const hu = Number(result.huShu ?? 0);
   const fan = Number(result.fan ?? 0);
-  let idx = -1;
-  if (hu >= 46) idx = 7;
-  else if (hu >= 41) idx = 6;
-  else if (hu >= 36) idx = 5;
-  else if (hu >= 31) idx = 4;
-  else if (hu >= 26) idx = 3;
-  else if (hu >= 21) idx = 2;
-  else if (hu >= 16) idx = 1;
-  else if (hu >= 10) idx = 0;
-  const eff = idx > 0 ? base + idx : base;
-  const raw = eff * Math.pow(2, fan);
-  const tierNames = ['小', '中', '大', '甲台', '双甲台', '三甲台', '四甲台', '五甲台'];
-  const tier = idx >= 0 ? tierNames[idx] : '';
-  const mult = fan > 0 ? `2<sup>${fan}</sup>` : '1';
+  const eff = effectiveBase(rules, hu);
+  const raw = eff * Math.max(1, fan);
+  const tier = result.tier || '';
+  const mult = fan > 0 ? fan : '1';
   const parts = [
     `胡息 <b>${hu}</b>${tier ? `（${tier}）` : ''}`,
-    `番数 <b>${fan}</b>`,
+    `倍数 <b>${fan}</b>`,
     `底分 <b>${eff}</b> × ${mult} = <b>${raw}</b>`,
   ];
   if (cap > 0 && raw > cap) parts.push(`封顶 <b>${cap}</b>`);
   parts.push(`得分 <b>${points}</b>`);
   return `<div class="score-formula" style="margin:10px 0 4px;padding:10px 12px;border-radius:10px;background:rgba(255,255,255,.06);font-size:13px;line-height:1.8">${parts.join(' <span style="opacity:.55">→</span> ')}</div>`;
+}
+
+// effectiveBase 按地区规则还原本局底分，用于结算公式展示。
+function effectiveBase(rules, hu) {
+  if (Number(rules.region) === 2) {
+    const base = Number(rules.baseScore || 0);
+    let idx = -1;
+    if (hu >= 46) idx = 7;
+    else if (hu >= 41) idx = 6;
+    else if (hu >= 36) idx = 5;
+    else if (hu >= 31) idx = 4;
+    else if (hu >= 26) idx = 3;
+    else if (hu >= 21) idx = 2;
+    else if (hu >= 16) idx = 1;
+    else if (hu >= 10) idx = 0;
+    if (idx < 0) idx = 1; // 无胡按中档（暂定口径）
+    return base + idx * (base === 10 ? 5 : 1);
+  }
+  // 泸州底分阶梯起始值由底分模式固定：不加底 2、加底 3（不信任旧快照里的 baseScore）。
+  const base = Number(rules.baseMode) === 1 ? 3 : 2;
+  const qia = Number(rules.qiaLuanMode || 1);
+  if (hu <= 0) {
+    return qia === 2 ? 6 : qia === 3 ? 8 : qia === 4 ? 10 : base + 1;
+  }
+  if (hu % 10 === 0) {
+    if (qia === 2) return hu >= 40 ? 8 : 5;
+    if (qia === 3 || qia === 4) return hu >= 40 ? 10 : 8;
+  }
+  return base + Math.max(0, Math.floor(hu / 10) - 1);
 }
 
 // patternLabels 把结算里的名堂标识转成中文并按顺序去重；自摸等信息以胜负类型兜底。
@@ -3170,11 +3531,7 @@ function patternLabels(result) {
     }
   };
   for (const p of result.patterns || []) add(PATTERN_LABEL[p] || p);
-  if (result.winType === 'self_draw' && result.special !== 'black_opening') add(PATTERN_LABEL.self_draw);
-  if (result.qiaHu) add(PATTERN_LABEL.qia_hu);
-  if (result.luanHu) add(PATTERN_LABEL.luan_hu);
   if (result.special) add(PATTERN_LABEL[result.special] || result.special);
-  if (result.baoType) add(result.baoType);
   return labels;
 }
 
@@ -3693,7 +4050,6 @@ async function showHistoryDetail(roundId) {
         <span class="score-pill">庄家 <b>${Number(res.dealerSeat) + 1}</b> 号位</span>
         <span class="score-pill">胡数 <b>${res.huShu ?? 0}</b></span>
         ${res.special ? `<span class="score-pill">特殊 <b>${esc(PATTERN_LABEL[res.special] || res.special)}</b></span>` : ''}
-        ${res.baoType ? `<span class="score-pill">包赔 <b>${esc(res.baoType)}</b></span>` : ''}
       </div>
       <table class="table-simple">
         <thead><tr><th>座位</th><th>玩家</th><th>本局</th><th>场累计</th></tr></thead>
@@ -3777,6 +4133,8 @@ function bindEvents() {
   $('#btn-dissolve').addEventListener('click', dissolveRoom);
   $('#btn-leave').addEventListener('click', leaveRoom);
   $('#btn-vote-dissolve').addEventListener('click', openVoteDissolveConfirm);
+  $('#btn-vote-kick').addEventListener('click', openKickVotePicker);
+  $('#btn-invite').addEventListener('click', inviteRoom);
   $('#btn-ready').addEventListener('click', toggleReady);
   $('#btn-last-session').addEventListener('click', () => {
     if (S.lastSession) openSessionResultModal(S.lastSession);
@@ -3801,7 +4159,9 @@ async function init() {
     return;
   }
   bindEvents();
-  buildSpecialPlays();
+  parseInviteLink();
+  buildSpecialPlays(1);
+  syncRulesForm(false);
 
   const savedServer = stored('server');
   const savedNick = stored('nickname');

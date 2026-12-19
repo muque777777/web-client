@@ -60,14 +60,20 @@
         <div class="panel">
           <h2>创建房间</h2>
           <div class="form-grid">
+            <label class="field">地区玩法
+              <select id="create-region">
+                <option value="1" selected>泸州大贰</option>
+                <option value="2">兴文大贰</option>
+              </select>
+            </label>
             <label class="field">一场局数
               <select id="create-rounds">
-                <option value="1">1 局</option>
-                <option value="2" selected>2 局</option>
-                <option value="3">3 局</option>
-                <option value="4">4 局</option>
-                <option value="6">6 局</option>
+                <option value="4" selected>4 局</option>
                 <option value="8">8 局</option>
+                <option value="12">12 局</option>
+                <option value="16">16 局</option>
+                <option value="20">20 局</option>
+                <option value="24">24 局</option>
               </select>
             </label>
             <label class="field">所属比赛
@@ -75,48 +81,45 @@
                 <option value="">不归属比赛</option>
               </select>
             </label>
-            <label class="field">底分模式
+            <label class="field" id="field-base-mode">底分模式
               <select id="create-base-mode">
-                <option value="1" selected>加底</option>
-                <option value="2">不加底</option>
+                <option value="2" selected>不加底</option>
+                <option value="1">加底</option>
               </select>
             </label>
-            <label class="field">底分
+            <label class="field" id="field-base-score">底分
               <select id="create-base-score">
-                <option value="2">2</option>
-                <option value="3">3</option>
-                <option value="4" selected>4</option>
-                <option value="5">5</option>
-                <option value="6">6</option>
-                <option value="7">7</option>
+                <option value="2" selected>2</option>
               </select>
+              <div id="base-score-hint" class="muted" style="display:none;margin-top:6px"></div>
             </label>
-            <label class="field">封顶颗数
+            <label class="field" id="field-cap">封顶颗数
               <select id="create-cap">
-                <option value="48">48</option>
-                <option value="96" selected>96</option>
-                <option value="128">128</option>
-                <option value="256">256</option>
-                <option value="280">280</option>
-                <option value="512">512</option>
+                <option value="32" selected>32</option>
               </select>
             </label>
-            <label class="field">恰乱档
+            <label class="field" id="field-qia-luan">恰乱档
               <select id="create-qia-luan">
-                <option value="1" selected>恰 2 / 乱 2</option>
-                <option value="2">恰 5 / 乱 6</option>
-                <option value="3">恰 8 / 乱 8</option>
-                <option value="4">恰 8 / 乱 10</option>
+                <option value="1" selected>默认</option>
+                <option value="2">恰五乱六</option>
+                <option value="3">恰八乱八</option>
+                <option value="4">恰八乱十</option>
               </select>
             </label>
           </div>
           <div class="switch-row">
             <label class="switch"><input type="checkbox" id="create-self-draw" checked><span>自摸翻倍</span></label>
-            <label class="switch"><input type="checkbox" id="create-pay-all" checked><span>放炮包赔</span></label>
+            <label class="switch"><input type="checkbox" id="create-pay-all"><span>放炮包赔</span></label>
             <label class="switch"><input type="checkbox" id="create-training"><span>训练房（1 真人 + 2 机器人）</span></label>
           </div>
           <div class="special-title">特殊玩法</div>
           <div id="special-plays" class="special-grid"></div>
+          <label class="field" id="field-bottom-reveal" style="display:none">底牌翻开
+            <select id="create-bottom-reveal">
+              <option value="1" selected>开局翻</option>
+              <option value="2">结束翻</option>
+            </select>
+          </label>
           <button id="btn-create" class="btn primary wide">创建房间</button>
         </div>
 
@@ -174,9 +177,11 @@
         <div class="room-header-actions">
           <span class="deadline" id="room-deadline"></span>
           <button id="btn-voice" class="btn small">语音</button>
+          <button id="btn-invite" class="btn small">邀请</button>
           <button id="btn-auto" class="btn small">托管：关</button>
           <button id="btn-change-table" class="btn small hidden">换桌</button>
           <button id="btn-room-history" class="btn small">牌局历史</button>
+          <button id="btn-vote-kick" class="btn small danger hidden">投票踢人</button>
           <button id="btn-vote-dissolve" class="btn small danger hidden">投票解散</button>
           <button id="btn-dissolve" class="btn small danger hidden">解散房间</button>
           <button id="btn-leave" class="btn small ghost">退出房间</button>
@@ -209,6 +214,7 @@
                 <div class="center-cards">
                   <div class="mini-card-slot"><span class="slot-label">待响应牌</span><div id="last-discard"></div></div>
                   <div class="mini-card-slot"><span class="slot-label">圈牌</span><div id="circle-card"></div></div>
+                  <div class="mini-card-slot"><span class="slot-label">底牌</span><div id="bottom-card"></div></div>
                 </div>
               </div>
               <div class="center-meta" id="center-meta"></div>
@@ -249,6 +255,6 @@
 
   <div id="modal-root"></div>
   <div id="toast-root"></div>
-  <script src="app.js?v=31"></script>
+  <script src="app.js?v=34"></script>
 </body>
 </html>
