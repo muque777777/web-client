@@ -536,6 +536,7 @@ async function enterLobby() {
 
   buildSpecialPlays(Number($('#create-region').value) || 1);
   syncRulesForm(false);
+  syncPlayerCountForm();
   renderRecentRoom();
   loadLobbyStats();
   loadCompetitions();
@@ -669,6 +670,21 @@ function syncRulesForm(reset) {
   buildSpecialPlays(Number(region.value) || 1, !!reset);
 }
 
+// syncPlayerCountForm 同步建房人数与训练房文案：机器人数量按房间人数补满座位。
+function syncPlayerCountForm() {
+  const select = $('#create-max-players');
+  const label = $('#create-training-label');
+  if (!select) return;
+  if (select.dataset.bound !== '1') {
+    select.dataset.bound = '1';
+    select.addEventListener('change', syncPlayerCountForm);
+  }
+  if (label) {
+    const bots = Math.max(1, (Number(select.value) || 3) - 1);
+    label.textContent = `训练房（1 真人 + ${bots} 机器人）`;
+  }
+}
+
 // requestGeoLocation 在登录后尽量获取一次定位并缓存；浏览器拒绝授权或超时时静默跳过。
 function requestGeoLocation() {
   if (!navigator.geolocation) return;
@@ -708,7 +724,7 @@ function readRulesForm() {
   const hasBottom = specialPlays.includes(10) || specialPlays.includes(11);
   return {
     region,
-    maxPlayers: 3,
+    maxPlayers: Number($('#create-max-players').value) || 3,
     baseMode,
     // 泸州底分阶梯起始值由模式固定（不加底 2、加底 3），不读取下拉框。
     baseScore: region === 2 ? Number($('#create-base-score').value) : (baseMode === 1 ? 3 : 2),
@@ -2312,6 +2328,7 @@ function rulesText(rules) {
   const parts = [];
   const xingwen = Number(rules.region) === 2;
   parts.push(`地区 <b>${xingwen ? '兴文大贰' : '泸州大贰'}</b>`);
+  parts.push(`人数 <b>${Number(rules.maxPlayers) === 2 ? '2 人' : (Number(rules.maxPlayers) === 4 ? '4 人（轮庄）' : '3 人')}</b>`);
   if (xingwen) {
     const labels = { 2: '2/3/4', 5: '5/6/7', 10: '10/15/20' };
     parts.push(`底分方案 <b>${labels[Number(rules.baseScore)] || rules.baseScore || 0}</b>`);
@@ -2354,17 +2371,33 @@ function sourceCardIndex(kind, fromSeat, count) {
   return -1;
 }
 
-// meldSourceDir 按牌桌固定布局（自己底部、下家左侧、上家右侧）计算来源箭头朝向。
+// meldSourceDir 按牌桌固定布局计算来源箭头朝向：
+// 三人房自己底部、下家左侧、上家右侧；二人房唯一对手在上方；
+// 四人房自己底部、下家右侧、对家顶部、上家左侧。
 function meldSourceDir(ownerSeat, sourceSeat, selfSeat) {
   if (sourceSeat < 0 || sourceSeat === ownerSeat) return '';
+  const seatCount = Number(S.room?.maxPlayers || 3);
+  if (seatCount === 2) {
+    if (ownerSeat === selfSeat) return 'up';
+    if (sourceSeat === selfSeat) return 'down';
+    return '';
+  }
+  if (seatCount === 4) {
+    const gap = (seat) => ((Number(seat) - Number(selfSeat)) % 4 + 4) % 4;
+    const dirs = ['down', 'right', 'up', 'left'];
+    const ownerGap = gap(ownerSeat);
+    const rel = (gap(sourceSeat) - ownerGap + 4) % 4;
+    return dirs[(ownerGap + rel) % 4];
+  }
+  const gap = (seat) => ((Number(seat) - Number(selfSeat)) % 3 + 3) % 3;
   if (ownerSeat === selfSeat) {
-    return (sourceSeat - selfSeat + 3) % 3 === 1 ? 'left' : 'right';
+    return gap(sourceSeat) === 1 ? 'left' : 'right';
   }
   if (sourceSeat === selfSeat) {
-    return (ownerSeat - selfSeat + 3) % 3 === 1 ? 'down-right' : 'down-left';
+    return gap(ownerSeat) === 1 ? 'down-right' : 'down-left';
   }
   // 两个对手之间：左家副露看右家朝右，右家副露看左家朝左。
-  return (ownerSeat - selfSeat + 3) % 3 === 1 ? 'right' : 'left';
+  return gap(ownerSeat) === 1 ? 'right' : 'left';
 }
 
 // meldEl 渲染一组副露；有来源时把来源牌排在最前，并在牌下方用箭头指向出牌者。
@@ -2484,16 +2517,46 @@ function renderTable() {
   if (!show) return;
 
   const g = S.game;
-  const selfSeat = Number(g.selfSeat);
+  // 四人轮庄房轮空时服务端下发 selfSeat=-1，自己的真实座位从房间成员列表取。
+  const engineSelfSeat = Number(g.selfSeat);
+  const selfRoom = selfRoomPlayer();
+  const selfRoomSeat = Number(selfRoom ? selfRoom.seat : engineSelfSeat);
+  const sittingOut = engineSelfSeat < 0;
   const players = mergedPlayers(g);
+  // 座位方位按实际人数计算：三人房为左侧下家/右侧上家，二人房唯一对手置顶居中，
+  // 四人房为右侧下家、顶部对家、左侧上家。
+  const seatCount = Number(S.room?.maxPlayers || players.length || 3);
+  const gapOf = (seat) => ((Number(seat) - selfRoomSeat) % seatCount + seatCount) % seatCount;
   const opponents = players
-    .filter((p) => Number(p.seat) !== selfSeat)
-    .sort((a, b) => Number(a.seat) - Number(b.seat));
-  const left = opponents.find((p) => (Number(p.seat) - selfSeat + 3) % 3 === 1) || opponents[0];
-  const right = opponents.find((p) => (Number(p.seat) - selfSeat + 3) % 3 === 2) || opponents[1];
-
-  renderOpponent($('#seat-left'), left);
-  renderOpponent($('#seat-right'), right);
+    .filter((p) => gapOf(p.seat) !== 0)
+    .sort((a, b) => gapOf(a.seat) - gapOf(b.seat));
+  const twoPlayer = seatCount === 2;
+  const fourPlayer = seatCount === 4;
+  $('#table').classList.toggle('two-players', twoPlayer);
+  $('#table').classList.toggle('four-players', fourPlayer);
+  $('#table').classList.toggle('sitting-out', sittingOut);
+  if (fourPlayer) {
+    const atGap = (gap) => opponents.find((p) => gapOf(p.seat) === gap) || null;
+    renderOpponent($('#seat-right'), atGap(1), selfRoomSeat);
+    renderOpponent($('#seat-top'), atGap(2), selfRoomSeat);
+    renderOpponent($('#seat-left'), atGap(3), selfRoomSeat);
+    // 补齐轮空座位占位：房间成员里未上桌的座位。
+    const tableSeats = new Set(opponents.map((p) => Number(p.seat)));
+    const outSeat = (S.room?.players || [])
+      .map((p) => Number(p.seat))
+      .filter((seat) => seat !== selfRoomSeat && !tableSeats.has(seat))
+      .sort((a, b) => gapOf(a) - gapOf(b))[0];
+    if (Number.isInteger(outSeat)) {
+      const node = [$('#seat-right'), $('#seat-top'), $('#seat-left')][gapOf(outSeat) - 1];
+      if (node) renderSittingOut(node, outSeat);
+    }
+  } else {
+    const left = twoPlayer ? opponents[0] : (opponents.find((p) => gapOf(p.seat) === 1) || opponents[0]);
+    const right = twoPlayer ? null : (opponents.find((p) => gapOf(p.seat) === 2) || opponents[1]);
+    renderOpponent($('#seat-left'), left, selfRoomSeat);
+    renderOpponent($('#seat-right'), right, selfRoomSeat);
+    $('#seat-top').innerHTML = '';
+  }
 
   $('#center-info').innerHTML = `第 <b>${S.room?.currentRound || g.round || 0}</b> 局 · ${PHASE_LABEL[g.phase] || g.phase} · 余牌 <b>${g.wallRemain ?? 0}</b>`;
   $('#last-discard').innerHTML = (g.lastDiscard || []).length
@@ -2510,9 +2573,9 @@ function renderTable() {
   }
   $('#center-meta').innerHTML = centerMetaHtml(Date.now());
 
-  const selfPlayer = players.find((p) => Number(p.seat) === selfSeat);
+  const selfPlayer = sittingOut ? null : players.find((p) => Number(p.seat) === engineSelfSeat);
   const exposedDraws = selfPlayer?.exposedDraws || [];
-  const myTurn = g.phase === 'playing' && Number(g.currentSeat) === selfSeat;
+  const myTurn = !sittingOut && g.phase === 'playing' && Number(g.currentSeat) === engineSelfSeat;
   const rec = recommendation();
   const recDiscard = rec?.action === 'discard' ? rec.card : null;
   // 翻牌不再需要手动打出，轮到自己时直接选择手牌。
@@ -2527,29 +2590,34 @@ function renderTable() {
       : '';
   $('#self-head').innerHTML = `
     <div>
-      <span class="self-name">${esc(playerName(selfSeat))}</span>
+      <span class="self-name">${esc(playerName(selfRoomSeat))}</span>
+      ${sittingOut ? '<span class="tag warn">本局轮空</span>' : ''}
       ${selfPlayer?.isDealer ? '<span class="tag dealer">庄</span>' : ''}
       ${selfPlayer?.bao ? '<span class="tag warn">爆牌</span>' : ''}
       ${g.phase === 'declaring' && selfPlayer?.declareResponded && !(g.selfQuadCards || []).length ? '<span class="tag">已表态</span>' : ''}
       ${selfPlayer?.out ? '<span class="tag out">已胡退出</span>' : ''}
-      <span class="hand-count">手牌 ${(g.selfHand || []).length} 张 · 翻牌 ${exposedDraws.length} 张 · 累计 ${fmtDelta(totalDelta(selfSeat))}</span>
+      <span class="hand-count">${sittingOut
+        ? `本局由其余三家行牌 · 累计 ${fmtDelta(totalDelta(selfRoomSeat))}`
+        : `手牌 ${(g.selfHand || []).length} 张 · 翻牌 ${exposedDraws.length} 张 · 累计 ${fmtDelta(totalDelta(selfRoomSeat))}`}</span>
     </div>
-    <div class="turn-hint">${declareHint || (myTurn ? (S.auto ? '托管中，自动出牌' : '轮到你打牌（超时自动出牌）') : '')}</div>`;
+    <div class="turn-hint">${sittingOut ? '本局轮空，可观战等待下一局' : (declareHint || (myTurn ? (S.auto ? '托管中，自动出牌' : '轮到你打牌（超时自动出牌）') : ''))}</div>`;
   $('#self-melds').innerHTML = (selfPlayer?.melds || [])
-    .map((m) => meldEl(m, { ownerSeat: selfSeat, selfSeat })).join('');
+    .map((m) => meldEl(m, { ownerSeat: selfRoomSeat, selfSeat: selfRoomSeat })).join('');
   // 翻牌与打牌按顺序合并展示，用「翻」「打」角标区分。
   $('#self-river').innerHTML = riverEls(selfPlayer, '牌河');
 
   const hand = sortCards(g.selfHand || []);
   const quadPending = new Set((g.selfQuadCards || []).map(cardKey));
-  $('#self-hand').innerHTML = hand.length
-    ? handColumnsHTML(hand, (c) => cardEl(c, {
-      static: !canDiscardHand,
-      noSelect: !canDiscardHand,
-      recommended: !!recDiscard && cardKey(c) === cardKey(recDiscard),
-      quadPending: quadPending.has(cardKey(c)),
-    }))
-    : '<span class="muted">无手牌</span>';
+  $('#self-hand').innerHTML = sittingOut
+    ? '<span class="muted">本局轮空，无需出牌</span>'
+    : (hand.length
+      ? handColumnsHTML(hand, (c) => cardEl(c, {
+        static: !canDiscardHand,
+        noSelect: !canDiscardHand,
+        recommended: !!recDiscard && cardKey(c) === cardKey(recDiscard),
+        quadPending: quadPending.has(cardKey(c)),
+      }))
+      : '<span class="muted">无手牌</span>');
   const bindSelectable = (selector) => {
     $$(selector).forEach((node) => {
       node.addEventListener('click', () => {
@@ -2566,7 +2634,7 @@ function renderTable() {
   renderActions();
 }
 
-function renderOpponent(node, player) {
+function renderOpponent(node, player, selfSeat) {
   if (!player) { node.innerHTML = ''; return; }
   const g = S.game;
   const active = (g.phase === 'playing' || g.phase === 'claiming' || g.phase === 'dealer_bao')
@@ -2581,8 +2649,19 @@ function renderOpponent(node, player) {
       <span class="muted">${fmtDelta(totalDelta(player.seat))}</span>
     </div>
     <div class="op-sub">手牌 ${player.handCount ?? 0} 张 ${tags.join('')}</div>
-    <div class="melds">${(player.melds || []).map((m) => meldEl(m, { ownerSeat: Number(player.seat), selfSeat: Number(g.selfSeat) })).join('')}</div>
+    <div class="melds">${(player.melds || []).map((m) => meldEl(m, { ownerSeat: Number(player.seat), selfSeat: Number(selfSeat) })).join('')}</div>
     <div class="discards">${riverEls(player, '牌河')}</div>
+  </div>`;
+}
+
+// renderSittingOut 渲染四人轮庄房的轮空座位占位。
+function renderSittingOut(node, seat) {
+  node.innerHTML = `<div class="opponent sitting-out">
+    <div class="op-head">
+      <span class="op-name">${esc(playerName(seat))}</span>
+      <span class="muted">${fmtDelta(totalDelta(seat))}</span>
+    </div>
+    <div class="op-sub"><span class="tag warn">本局轮空</span></div>
   </div>`;
 }
 
@@ -2625,6 +2704,11 @@ function renderActions() {
     return;
   }
   const selfSeat = Number(g.selfSeat);
+  if (selfSeat < 0) {
+    // 四人轮庄房的轮空座位本局不具备任何行牌操作。
+    box.innerHTML = '<span class="muted">本局轮空，等待下一局</span>';
+    return;
+  }
   const buttons = [];
   const opts = g.claimOptions;
   const rec = recommendation();
@@ -4017,6 +4101,30 @@ function renderHistoryList() {
   }
 }
 
+// historyDealHTML 渲染开局发牌回看：手牌按牌面整理，牌墙严格按摸牌顺序编号。
+function historyDealHTML(deal, nameOf) {
+  if (!deal) {
+    return '<div class="muted">该局没有保存开局发牌记录：仅上线后新开的三人局会记录，旧牌局或二人局无法还原。</div>';
+  }
+  if (!deal.available) {
+    return '<div class="muted">发牌记录损坏或不完整，无法展示。</div>';
+  }
+  const hands = (deal.hands || []).map((h) => {
+    const seat = Number(h.seat);
+    return `<div class="hand-row">
+      <span class="hand-label">${Number(seat) + 1} 号位 · ${esc(nameOf(seat))}</span>
+      <div class="hand-cards">${sortCards(h.cards).map((c) => cardEl(c, { static: true })).join('')}</div>
+    </div>`;
+  }).join('');
+  const wall = (deal.wall || []).map((c, i) => `<span class="wall-card"><em>${i + 1}</em>${cardEl(c, { static: true })}</span>`).join('');
+  const hash = deal.deckHash ? ` · 摘要 ${esc(deal.deckHash)}` : '';
+  return `<div class="result-section-title">初始手牌</div>
+    <div class="hands-grid">${hands || '<div class="muted">无</div>'}</div>
+    <div class="result-section-title" style="margin-top:12px">底牌（牌墙）顺序</div>
+    <div class="history-wall-hint muted">按摸牌顺序排列：第 1 张先摸，最后一张为海底${hash}</div>
+    <div class="history-wall">${wall || '<span class="muted">牌墙为空</span>'}</div>`;
+}
+
 async function showHistoryDetail(roundId) {
   try {
     const res = await rpc('game_history_get', 'GameHistoryGetRequest', 'GameHistoryGetResponse', { roundId });
@@ -4055,6 +4163,10 @@ async function showHistoryDetail(roundId) {
         <thead><tr><th>座位</th><th>玩家</th><th>本局</th><th>场累计</th></tr></thead>
         <tbody>${players || '<tr><td colspan="4" class="muted">无</td></tr>'}</tbody>
       </table>
+      <details class="history-deal">
+        <summary>初始手牌与底牌顺序</summary>
+        ${historyDealHTML(res.deal, historyPlayerName)}
+      </details>
       <h3 style="margin:16px 0 4px">行牌记录（${(res.actions || []).length} 条）</h3>
       <div class="actions-log">${actions || '<div class="muted">无</div>'}</div>
       <div class="modal-actions">
