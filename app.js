@@ -56,8 +56,8 @@ const SPECIAL_PLAYS_LUZHOU = [
   [12, '二维码'], [13, '血战'],
 ];
 const SPECIAL_PLAYS_XINGWEN = [
-  [4, '归'], [6, '圈'], [7, '空中飞／水上漂／海底捞／海底炮'],
-  [15, '整胡翻倍'], [16, '查叫'],
+  [4, '归'], [17, '无限归'], [6, '圈'], [7, '空中飞／水上漂／海底捞／海底炮'],
+  [10, '红底'], [11, '堂底归'], [15, '整胡翻倍'], [16, '查叫'],
 ];
 const STATUS_LABEL = { waiting: '等待准备', playing: '行牌中', between_rounds: '局间准备', dissolved: '已解散' };
 const PHASE_LABEL = { declaring: '开局声明', dealer_bao: '首舍补爆', playing: '行牌', claiming: '响应中', finished: '本局结束' };
@@ -69,7 +69,7 @@ const ACTION_LABEL = {
 const QIA_LUAN_LABEL = { 1: '默认', 2: '恰五乱六', 3: '恰八乱八', 4: '恰八乱十' };
 const PATTERN_LABEL = {
   self_draw: '自摸', qia_hu: '恰胡', luan_hu: '乱胡', red_hu: '红胡', black_hu: '黑胡',
-  gui: '归', circle: '圈', air_fly: '空中飞', black_opening: '黑摆',
+  gui: '归', unlimited_gui: '无限归', circle: '圈', air_fly: '空中飞', black_opening: '黑摆',
   three_long_four_kan: '三拢四坎', three_zhao: '三招胡', kun_hu: '昆胡',
   red_bottom: '红底', hall_bottom_gui: '堂底归', qr_code: '二维码',
   whole_hu_double: '整胡翻倍', bao_pai_1: '爆牌×1', bao_pai_2: '爆牌×2', bao_pai_3: '爆牌×3',
@@ -594,6 +594,16 @@ function buildSpecialPlays(region, reset) {
   if (box.dataset.bound !== '1') {
     box.dataset.bound = '1';
     box.addEventListener('change', updateBottomRevealField);
+    // 归与无限归互斥：勾选一项时自动取消另一项。
+    box.addEventListener('change', (e) => {
+      const input = e.target.closest('input[data-special]');
+      if (!input || !input.checked) return;
+      const value = Number(input.dataset.special);
+      if (value !== 4 && value !== 17) return;
+      const other = value === 4 ? 17 : 4;
+      const otherInput = box.querySelector(`input[data-special="${other}"]`);
+      if (otherInput) otherInput.checked = false;
+    });
   }
   if (box.dataset.built === String(region)) {
     if (reset) $$('#special-plays input[data-special]').forEach((x) => { x.checked = false; });
