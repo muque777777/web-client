@@ -299,6 +299,10 @@ code { background: rgba(0,0,0,.35); padding: 1px 5px; border-radius: 5px; color:
 .self-name { font-size: 13px; font-weight: 700; }
 .self-melds { display: flex; flex-wrap: wrap; gap: 5px; min-height: 30px; margin: 6px 0; }
 .self-hand { display: flex; flex-wrap: wrap; gap: 6px; min-height: 76px; align-items: flex-end; }
+.observed-hand { width: 100%; }
+.observed-hand-title { margin-bottom: 7px; color: var(--gold); font-size: 12px; font-weight: 700; }
+.observed-hand-title span { margin-left: 6px; color: var(--muted); font-weight: 400; }
+.observed-hand-cards { display: flex; flex-wrap: wrap; gap: 6px; min-height: 76px; align-items: flex-end; }
 /* 同点牌合成一列：小写在上、大写在下 */
 .hand-col { display: flex; flex-direction: column; gap: 2px; }
 .self-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; min-height: 34px; align-items: center; }

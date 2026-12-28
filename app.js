@@ -2557,6 +2557,8 @@ function renderTable() {
   const selfRoom = selfRoomPlayer();
   const selfRoomSeat = Number(selfRoom ? selfRoom.seat : engineSelfSeat);
   const sittingOut = engineSelfSeat < 0;
+  const observedHand = sittingOut ? g.observedHand : null;
+  const observedCards = sortCards(observedHand?.cards || []);
   const players = mergedPlayers(g);
   // 座位方位按实际人数计算：三人房为左侧下家/右侧上家，二人房唯一对手置顶居中，
   // 四人房为右侧下家、顶部对家、左侧上家。
@@ -2632,10 +2634,12 @@ function renderTable() {
       ${g.phase === 'declaring' && selfPlayer?.declareResponded && !(g.selfQuadCards || []).length ? '<span class="tag">已表态</span>' : ''}
       ${selfPlayer?.out ? '<span class="tag out">已胡退出</span>' : ''}
       <span class="hand-count">${sittingOut
-        ? `本局由其余三家行牌 · 累计 ${fmtDelta(totalDelta(selfRoomSeat))}`
+        ? (observedHand
+          ? `庄家手牌 ${observedCards.length} 张 · 累计 ${fmtDelta(totalDelta(selfRoomSeat))}`
+          : `本局由其余三家行牌 · 累计 ${fmtDelta(totalDelta(selfRoomSeat))}`)
         : `手牌 ${(g.selfHand || []).length} 张 · 翻牌 ${exposedDraws.length} 张 · 累计 ${fmtDelta(totalDelta(selfRoomSeat))}`}</span>
     </div>
-    <div class="turn-hint">${sittingOut ? '本局轮空，可观战等待下一局' : (declareHint || (myTurn ? (S.auto ? '托管中，自动出牌' : '轮到你打牌（超时自动出牌）') : ''))}</div>`;
+    <div class="turn-hint">${sittingOut ? '本局醒家，仅可查看庄家手牌' : (declareHint || (myTurn ? (S.auto ? '托管中，自动出牌' : '轮到你打牌（超时自动出牌）') : ''))}</div>`;
   $('#self-melds').innerHTML = (selfPlayer?.melds || [])
     .map((m) => meldEl(m, { ownerSeat: selfRoomSeat, selfSeat: selfRoomSeat })).join('');
   // 翻牌与打牌按顺序合并展示，用「翻」「打」角标区分。
@@ -2644,7 +2648,14 @@ function renderTable() {
   const hand = sortCards(g.selfHand || []);
   const quadPending = new Set((g.selfQuadCards || []).map(cardKey));
   $('#self-hand').innerHTML = sittingOut
-    ? '<span class="muted">本局轮空，无需出牌</span>'
+    ? (observedHand
+      ? `<div class="observed-hand">
+          <div class="observed-hand-title">${esc(playerName(observedHand.seat))}（庄家）的手牌 <span>仅醒家可见</span></div>
+          <div class="observed-hand-cards">${observedCards.length
+            ? handColumnsHTML(observedCards, (c) => cardEl(c, { static: true, noSelect: true }))
+            : '<span class="muted">庄家当前无暗手</span>'}</div>
+        </div>`
+      : '<span class="muted">本局轮空，等待下一局</span>')
     : (hand.length
       ? handColumnsHTML(hand, (c) => cardEl(c, {
         static: !canDiscardHand,
