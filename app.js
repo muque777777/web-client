@@ -52,13 +52,18 @@ const RANKS_UPPER = ['', '壹', '贰', '叁', '肆', '伍', '陆', '柒', '捌',
 // 特殊玩法按地区区分：泸州与兴文可选项目不同，服务端会再次校验。
 const SPECIAL_PLAYS_LUZHOU = [
   [3, '三拢四坎'], [4, '归'], [5, '三招胡'], [6, '圈'], [7, '空中飞'],
-  [8, '黑摆'], [9, '昆四番'], [10, '红底'], [11, '堂底归'],
-  [12, '二维码'], [13, '血战'],
+  [18, '水上漂'], [8, '黑摆'], [10, '红堂底'], [12, '二维码'],
 ];
 const SPECIAL_PLAYS_XINGWEN = [
   [4, '归'], [17, '无限归'], [6, '圈'], [7, '空中飞／水上漂／海底捞／海底炮'],
-  [10, '红底'], [11, '堂底归'], [15, '整胡翻倍'], [16, '查叫'],
+  [10, '红堂底'], [12, '二维码'], [16, '查叫'],
 ];
+// 标准建房面板隐藏的旧玩法仍保留名称，用于兼容旧房间的规则摘要。
+const SPECIAL_PLAY_LABELS = {
+  3: '三拢四坎', 4: '归', 5: '三招胡', 6: '圈', 8: '黑摆', 9: '昆四番',
+  10: '红底', 11: '堂底归', 12: '二维码', 13: '血战', 15: '整胡翻倍',
+  16: '查叫', 17: '无限归', 18: '水上漂',
+};
 const STATUS_LABEL = { waiting: '等待准备', playing: '行牌中', between_rounds: '局间准备', dissolved: '已解散' };
 const PHASE_LABEL = { declaring: '开局声明', dealer_bao: '首舍补爆', playing: '行牌', claiming: '响应中', finished: '本局结束' };
 const MELD_LABEL = { 1: '碰', 2: '砍', 3: '招', 4: '垅', 5: '吃' };
@@ -151,7 +156,7 @@ let protoRoot = null;
 let voiceAudio = null;
 const T = {};
 // proto 与 app.js 共用版本号：改协议后同时递增，避免浏览器命中旧缓存。
-const PROTO_VER = '34';
+const PROTO_VER = '35';
 // 与服务端 api.JoinSource 对齐：进房来源随 JoinRoomRequest 上报。
 const JOIN_SOURCE_ROOM_ID = 1;
 const JOIN_SOURCE_INVITE_LINK = 2;
@@ -576,7 +581,7 @@ function fillSelect(select, values, labels) {
   select.value = values.includes(current) ? String(current) : String(values[0]);
 }
 
-// updateBottomRevealField 控制“底牌翻开”选项：勾选红底或堂底归时显示。
+// updateBottomRevealField 控制“底牌翻开”选项：勾选红堂底时显示。
 function updateBottomRevealField() {
   const field = $('#field-bottom-reveal');
   if (!field) return;
@@ -587,34 +592,47 @@ function updateBottomRevealField() {
   if (!show) reveal.value = '1';
 }
 
+// syncSpecialPlayDependencies 维护“无限归”对“归”的主从关系。
+function syncSpecialPlayDependencies() {
+  const box = $('#special-plays');
+  const gui = box?.querySelector('input[data-special="4"]');
+  const infinity = box?.querySelector('input[data-special="17"]');
+  if (!infinity) return;
+  const enabled = !!gui?.checked;
+  infinity.disabled = !enabled;
+  infinity.closest('label')?.classList.toggle('disabled', !enabled);
+  if (!enabled) infinity.checked = false;
+}
+
 // buildSpecialPlays 按地区重建特殊玩法勾选项；切换地区时默认全部不勾。
 function buildSpecialPlays(region, reset) {
   const box = $('#special-plays');
   if (!box) return;
   if (box.dataset.bound !== '1') {
     box.dataset.bound = '1';
-    box.addEventListener('change', updateBottomRevealField);
-    // 归与无限归互斥：勾选一项时自动取消另一项。
-    box.addEventListener('change', (e) => {
-      const input = e.target.closest('input[data-special]');
-      if (!input || !input.checked) return;
-      const value = Number(input.dataset.special);
-      if (value !== 4 && value !== 17) return;
-      const other = value === 4 ? 17 : 4;
-      const otherInput = box.querySelector(`input[data-special="${other}"]`);
-      if (otherInput) otherInput.checked = false;
+    box.addEventListener('change', () => {
+      syncSpecialPlayDependencies();
+      updateBottomRevealField();
     });
   }
   if (box.dataset.built === String(region)) {
     if (reset) $$('#special-plays input[data-special]').forEach((x) => { x.checked = false; });
+    syncSpecialPlayDependencies();
     updateBottomRevealField();
     return;
   }
   box.dataset.built = String(region);
   const plays = Number(region) === 2 ? SPECIAL_PLAYS_XINGWEN : SPECIAL_PLAYS_LUZHOU;
   box.innerHTML = plays.map(([value, label]) =>
-    `<label class="switch"><input type="checkbox" data-special="${value}"><span>${label}</span></label>`
+    `<label class="switch${value === 17 ? ' special-child' : ''}"><input type="checkbox" data-special="${value}"><span>${value === 17 ? '└ ' : ''}${label}</span></label>`
   ).join('');
+  const fixed = $('#fixed-rules');
+  if (fixed) {
+    fixed.textContent = Number(region) === 2
+      ? '天胡、地胡、爆牌、黑胡、红胡、昆胡、梗、无胡'
+      : '查叫（仅自动判下叫）、天胡、地胡、爆牌、黑胡、红胡、昆胡、梗、无胡、海底捞、海底炮';
+  }
+  syncSpecialPlayDependencies();
   updateBottomRevealField();
 }
 
@@ -731,6 +749,9 @@ function readRulesForm() {
   const region = Number($('#create-region').value) || 1;
   const baseMode = region === 2 ? 2 : Number($('#create-base-mode').value);
   const specialPlays = $$('#special-plays input[data-special]').filter((x) => x.checked).map((x) => Number(x.dataset.special));
+  // 红堂底是一个 UI 选项，同时启用红底与堂底归；无限归始终携带普通归。
+  if (specialPlays.includes(10) && !specialPlays.includes(11)) specialPlays.push(11);
+  if (specialPlays.includes(17) && !specialPlays.includes(4)) specialPlays.push(4);
   const hasBottom = specialPlays.includes(10) || specialPlays.includes(11);
   return {
     region,
@@ -742,7 +763,7 @@ function readRulesForm() {
     qiaLuanMode: region === 2 ? 1 : Number($('#create-qia-luan').value),
     selfDrawDouble: $('#create-self-draw').checked,
     discardPayAll: $('#create-pay-all').checked,
-    // 红底与堂底归共用翻开时机：开局翻 1、结束翻 2。
+    // 红堂底共用翻开时机：开局翻 1、结束翻 2。
     bottomReveal: hasBottom ? Number($('#create-bottom-reveal').value) : 0,
     specialPlays,
   };
@@ -2351,11 +2372,15 @@ function rulesText(rules) {
   if (!xingwen) parts.push(`恰乱 <b>${QIA_LUAN_LABEL[Number(rules.qiaLuanMode)] || '默认'}</b>`);
   if (rules.selfDrawDouble) parts.push('自摸翻倍');
   if (rules.discardPayAll) parts.push('放炮包赔');
-  const playList = xingwen ? SPECIAL_PLAYS_XINGWEN : SPECIAL_PLAYS_LUZHOU;
   const specialValues = (rules.specialPlays || []).map((v) => Number(v));
-  const specials = specialValues.map((v) => (playList.find(([x]) => Number(x) === v) || [0, ''])[1]).filter(Boolean);
+  const combinedBottom = specialValues.includes(10) && specialValues.includes(11);
+  const specials = specialValues.filter((v) => !combinedBottom || (v !== 10 && v !== 11)).map((v) => {
+    if (v === 7) return xingwen ? '空中飞／水上漂／海底捞／海底炮' : '空中飞';
+    return SPECIAL_PLAY_LABELS[v] || '';
+  }).filter(Boolean);
+  if (combinedBottom) specials.unshift('红堂底');
   if (specials.length) parts.push('特殊：' + specials.join('、'));
-  if (!xingwen && (specialValues.includes(10) || specialValues.includes(11))) {
+  if (specialValues.includes(10) || specialValues.includes(11)) {
     parts.push(`底牌 <b>${Number(rules.bottomReveal) === 2 ? '结束翻' : '开局翻'}</b>`);
   }
   return parts.map((x) => `<div>${x}</div>`).join('');
